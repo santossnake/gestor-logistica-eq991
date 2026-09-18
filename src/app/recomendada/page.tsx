@@ -19,7 +19,10 @@ export default function RecomendadaPage() {
   };
 
   const overrides = typeof window !== 'undefined' ? getFleetOverrides() : {};
-  const initialFleet = MOCK_VIATURAS.map((v) => sanitizeViaturaKm(overrides[v.id] ? { ...v, ...overrides[v.id] } : v));
+  const initialFleet = MOCK_VIATURAS.map((v) => {
+    const vOverride = overrides[v.id] || overrides[v.matricula] || overrides[v.qr_code_token];
+    return sanitizeViaturaKm(vOverride ? { ...v, ...vOverride } : v);
+  });
   const initialAnomalies = MOCK_ANOMALIAS;
   const initialForced = initialFleet.find((v) => v.is_forcada_recomendada && v.estado === 'DISPONIVEL');
   const initialRec = initialForced || initialFleet.find((v) => v.estado === 'DISPONIVEL') || initialFleet[0];
@@ -62,7 +65,8 @@ export default function RecomendadaPage() {
 
         let fleet: Viatura[] = vData && vData.length > 0 ? vData : MOCK_VIATURAS;
         fleet = fleet.map((v) => {
-          const sanitized = sanitizeViaturaKm(localOverrides[v.id] ? { ...v, ...localOverrides[v.id] } : v);
+          const vOverride = localOverrides[v.id] || localOverrides[v.matricula] || localOverrides[v.qr_code_token];
+          const sanitized = sanitizeViaturaKm(vOverride ? { ...v, ...vOverride } : v);
 
           const activeEmp = mergedEmp.find(
             (e) => e.viatura_id === v.id && (e.estado === 'ATIVO' || (e as any).estado === 'ATIVO') && !e.data_devolucao_real
@@ -102,7 +106,9 @@ export default function RecomendadaPage() {
           let estadoFinal = sanitized.estado;
           let localChaveFinal = sanitized.localizacao_atual_chave;
 
-          if (activeMarcha) {
+          if (sanitized.estado === 'DISPONIVEL') {
+            estadoFinal = 'DISPONIVEL';
+          } else if (activeMarcha) {
             estadoFinal = 'EM_USO';
           }
 

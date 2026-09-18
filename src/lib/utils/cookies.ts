@@ -128,8 +128,13 @@ export function resetFleetOverridesToReal() {
 }
 
 export function getFleetOverrides(): Record<string, any> {
-  // Always return empty object so Supabase online database values are 100% authoritative
-  return {};
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(FLEET_OVERRIDES_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch (err) {
+    return {};
+  }
 }
 
 export function saveFleetOverride(viaturaId: string, updates: Record<string, any>) {
@@ -147,6 +152,12 @@ export function saveFleetOverride(viaturaId: string, updates: Record<string, any
   } catch (err) {
     console.error('Erro ao guardar alteração local da frota:', err);
   }
+}
+
+export function saveFleetOverrideMultiKey(viatura: { id: string; matricula: string; qr_code_token?: string }, updates: Record<string, any>) {
+  if (viatura.id) saveFleetOverride(viatura.id, updates);
+  if (viatura.matricula) saveFleetOverride(viatura.matricula, updates);
+  if (viatura.qr_code_token) saveFleetOverride(viatura.qr_code_token, updates);
 }
 
 export function isReservationOverlapping(

@@ -186,23 +186,33 @@ export default function AdminViaturasPage() {
           return s !== '' && s !== 'N/D' && s !== 'ND' && s !== 'N/A' && s !== 'NULL' && s !== 'UNDEFINED';
         };
 
+        const localOverrides = getFleetOverrides();
+
         const updatedFleet = sanitized.map((v) => {
+          const vOverride = localOverrides[v.id] || localOverrides[v.matricula] || localOverrides[v.qr_code_token];
+          const vWithOverride = vOverride ? { ...v, ...vOverride } : v;
+
           const activeMarcha = marchasList.find(
             (m) => (m.viatura_id === v.id || m.viatura_id === v.matricula || m.viatura_id === v.qr_code_token) && !m.data_chegada
           );
-          if (v.estado === 'EM_USO' || activeMarcha) {
+
+          if (vWithOverride.estado === 'DISPONIVEL') {
+            return { ...vWithOverride, estado: 'DISPONIVEL' };
+          }
+
+          if (vWithOverride.estado === 'EM_USO' || activeMarcha) {
             const cond =
               (isValidoCondutor(activeMarcha?.trigrama_ou_condutor_inicio) ? activeMarcha?.trigrama_ou_condutor_inicio : null) ||
-              (isValidoCondutor(v.localizacao_atual_chave) && !v.localizacao_atual_chave.includes('Chaveiro') && !v.localizacao_atual_chave.includes('Telheiro') ? v.localizacao_atual_chave : null) ||
-              (isValidoCondutor((v as any).condutor_atual) ? (v as any).condutor_atual : null) ||
+              (isValidoCondutor(vWithOverride.localizacao_atual_chave) && !vWithOverride.localizacao_atual_chave.includes('Chaveiro') && !vWithOverride.localizacao_atual_chave.includes('Telheiro') ? vWithOverride.localizacao_atual_chave : null) ||
+              (isValidoCondutor((vWithOverride as any).condutor_atual) ? (vWithOverride as any).condutor_atual : null) ||
               (isValidoCondutor(activeMarcha?.nip_inicio) ? activeMarcha?.nip_inicio : null) ||
               null;
 
             if (cond) {
-              return { ...v, estado: 'EM_USO', localizacao_atual_chave: cond };
+              return { ...vWithOverride, estado: 'EM_USO', localizacao_atual_chave: cond };
             }
           }
-          return v;
+          return vWithOverride;
         });
 
         setViaturas(updatedFleet);

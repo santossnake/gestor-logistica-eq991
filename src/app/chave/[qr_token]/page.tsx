@@ -28,7 +28,7 @@ import {
   Building2,
   LocateFixed
 } from 'lucide-react';
-import { getStoredMilitaryProfile, saveMilitaryProfile, saveFleetOverride, getFleetOverrides, getStoredLocais, getStoredMarchas, saveStoredMarchas, getStoredEmprestimos, MilitaryProfile } from '@/lib/utils/cookies';
+import { getStoredMilitaryProfile, saveMilitaryProfile, saveFleetOverride, saveFleetOverrideMultiKey, getFleetOverrides, getStoredLocais, getStoredMarchas, saveStoredMarchas, getStoredEmprestimos, MilitaryProfile } from '@/lib/utils/cookies';
 import { supabase, isSupabaseConfigured, Viatura, LocalItem, RegistoMarcha, EmprestimoExterno, Anomalia } from '@/lib/supabase/client';
 import { MOCK_VIATURAS, MOCK_LOCAIS, MOCK_MARCHAS, MOCK_ANOMALIAS } from '@/lib/mock-data';
 import { LiveGpsTracker } from '@/components/LiveGpsTracker';
@@ -469,17 +469,18 @@ export default function ChavePage() {
 
       if (isSupabaseConfigured()) {
         try {
+          const vFilter = `id.eq.${viatura.id},matricula.eq.${viatura.matricula},qr_code_token.eq.${viatura.qr_code_token}`;
           await supabase.from('viaturas').update({
             estado: 'EM_USO',
             km_atuais: kmInicialInput,
             localizacao_atual_chave: localChaveCondutor
-          }).eq('id', viatura.id);
+          }).or(vFilter);
         } catch (netErr: any) {
           console.warn('Erro de rede ao atualizar estado da viatura no Supabase:', netErr);
         }
       }
 
-      saveFleetOverride(viatura.id, {
+      saveFleetOverrideMultiKey(viatura, {
         estado: 'EM_USO',
         km_atuais: kmInicialInput,
         localizacao_atual_chave: localChaveCondutor
@@ -622,16 +623,17 @@ export default function ChavePage() {
       const localChaveNovoCondutor = profile.trigramaOuCondutor || 'Novo Condutor';
       if (isSupabaseConfigured()) {
         try {
+          const vFilter = `id.eq.${viatura.id},matricula.eq.${viatura.matricula},qr_code_token.eq.${viatura.qr_code_token}`;
           await supabase.from('viaturas').update({
             estado: 'EM_USO',
             localizacao_atual_chave: localChaveNovoCondutor
-          }).eq('id', viatura.id);
+          }).or(vFilter);
         } catch (netErr: any) {
           console.warn('Erro de rede ao atualizar localização da chave no Supabase:', netErr);
         }
       }
 
-      saveFleetOverride(viatura.id, {
+      saveFleetOverrideMultiKey(viatura, {
         estado: 'EM_USO',
         localizacao_atual_chave: localChaveNovoCondutor
       });
@@ -688,43 +690,66 @@ export default function ChavePage() {
     const { finalKeyLoc, finalVtrLoc } = pendingCloseLocations;
 
     try {
-      if (marchaAtiva) {
-        const updatePayload = {
-          nip_fim: profile.nip,
-          trigrama_ou_condutor_fim: profile.trigramaOuCondutor,
-          km_final: kmFinalInput,
-          nivel_combustivel: nivelCombustivel,
-          litros_abastecidos: abasteceu ? litros : 0,
-          valor_abastecido: abasteceu ? valorEuros : 0,
-          localizacao_chave: finalKeyLoc,
-          localizacao_viatura: finalVtrLoc,
-          checklist_documentos: checkDocs,
-          checklist_cartao: checkCartao,
-          checklist_seguranca: checkSeguranca,
-          necessita_limpeza: necessitaLimpeza,
-          data_chegada: new Date().toISOString()
-        };
+      const nowIso = new Date().toISOString();
+      const closePayload = {
+        nip_fim: profile.nip,
+        trigrama_ou_condutor_fim: profile.trigramaOuCondutor,
+        km_final: kmFinalInput,
+        nivel_combustivel: nivelCombustivel,
+        litros_abastecidos: abasteceu ? litros : 0,
+        valor_abastecido: abasteceu ? valorEuros : 0,
+        localizacao_chave: finalKeyLoc,
+        localizacao_viatura: finalVtrLoc,
+        checklist_documentos: checkDocs,
+        checklist_cartao: checkCartao,
+        checklist_seguranca: checkSeguranca,
+        necessita_limpeza: necessitaLimpeza,
+        data_chegada: nowIso
+      };
 
+      if (marchaAtiva) {
         if (isSupabaseConfigured()) {
           try {
-            let { error } = await supabase.from('registos_marcha').update(updatePayload).eq('id', marchaAtiva.id);
+            let { error } = await supabase.from('registos_marcha').update(closePayload).eq('id', marchaAtiva.id);
             if (error && (error.message.includes('trigrama') || error.message.includes('destino_funcao'))) {
-              const { trigrama_ou_condutor_fim, ...cleanUpdate } = updatePayload;
+              const { trigrama_ou_condutor_fim, ...cleanUpdate } = closePayload;
               await supabase.from('registos_marcha').update(cleanUpdate).eq('id', marchaAtiva.id);
             }
           } catch (netErr: any) {
             console.warn('Erro de rede ao finalizar marcha no Supabase:', netErr);
           }
         }
-
-        // Save local marchas update
-        const currentMarchas = getStoredMarchas();
-        const updatedMarchaObj = { ...marchaAtiva, ...updatePayload };
-        saveStoredMarchas([updatedMarchaObj, ...currentMarchas.filter((m: any) => m.id !== marchaAtiva.id)]);
       }
 
-      // Save local override so state persists across page refreshes
-      saveFleetOverride(viatura.id, {
+      // Fechar quaisquer outras marchas abertas nesta viatura no Supabase
+      if (isSupabaseConfigured()) {
+        try {
+          const marchaFilter = `viatura_id.eq.${viatura.id},viatura_id.eq.${viatura.matricula},viatura_id.eq.${viatura.qr_code_token}`;
+          const { trigrama_ou_condutor_fim, ...cleanUpdate } = closePayload;
+          await supabase.from('registos_marcha').update(cleanUpdate).or(marchaFilter).is('data_chegada', null);
+        } catch (netErr: any) {
+          console.warn('Erro de rede ao encerrar marchas órfãs no Supabase:', netErr);
+        }
+      }
+
+      // Atualizar local storage marchas: fechar qualquer marcha em aberto desta viatura
+      const currentMarchas = getStoredMarchas();
+      const updatedMarchas = currentMarchas.map((m: any) => {
+        if (
+          (m.viatura_id === viatura.id || m.viatura_id === viatura.matricula || m.viatura_id === viatura.qr_code_token) &&
+          !m.data_chegada
+        ) {
+          return { ...m, ...closePayload };
+        }
+        return m;
+      });
+      if (marchaAtiva && !updatedMarchas.some((m: any) => m.id === marchaAtiva.id)) {
+        updatedMarchas.unshift({ ...marchaAtiva, ...closePayload });
+      }
+      saveStoredMarchas(updatedMarchas);
+
+      // Save local override multi-key so state persists across page refreshes
+      saveFleetOverrideMultiKey(viatura, {
         estado: 'DISPONIVEL',
         km_atuais: kmFinalInput,
         localizacao_atual_viatura: finalVtrLoc,
@@ -734,6 +759,7 @@ export default function ChavePage() {
 
       if (isSupabaseConfigured()) {
         try {
+          const vFilter = `id.eq.${viatura.id},matricula.eq.${viatura.matricula},qr_code_token.eq.${viatura.qr_code_token}`;
           await supabase
             .from('viaturas')
             .update({
@@ -743,7 +769,7 @@ export default function ChavePage() {
               localizacao_atual_chave: finalKeyLoc,
               necessita_limpeza: necessitaLimpeza
             })
-            .eq('id', viatura.id);
+            .or(vFilter);
         } catch (netErr: any) {
           console.warn('Erro de rede ao atualizar viatura no Supabase:', netErr);
         }
