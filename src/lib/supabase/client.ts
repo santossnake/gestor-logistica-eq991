@@ -14,6 +14,8 @@ export const isSupabaseConfigured = (): boolean => {
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey);
 
+export type EstadoViatura = 'DISPONIVEL' | 'RESERVADA' | 'EM_USO' | 'MANUTENCAO' | 'EMPRESTADA_EXTERNO';
+
 export interface Viatura {
   id: string;
   matricula: string;
@@ -21,35 +23,31 @@ export interface Viatura {
   num_lugares: number;
   tem_gancho_reboque: boolean;
   km_atuais: number;
-  estado: 'DISPONIVEL' | 'RESERVADA' | 'EM_USO' | 'MANUTENCAO' | 'EMPRESTADA_EXTERNO';
+  estado: EstadoViatura;
+  condutor_atual?: string | null;
   necessita_limpeza: boolean;
-  data_ultima_limpeza?: string;
-  limpo_por_nip?: string;
+  data_ultima_limpeza?: string | null;
+  limpo_por_nip?: string | null;
   localizacao_atual_viatura: string;
   localizacao_atual_chave: string;
-  latitude_atual: number;
-  longitude_atual: number;
-  fonte_ultima_localizacao?: string;
-  ultima_localizacao_at?: string;
   qr_code_token: string;
   is_forcada_recomendada?: boolean;
-  km_proxima_revisao?: number;
-  data_proxima_revisao?: string;
+  km_proxima_revisao?: number | null;
+  data_proxima_revisao?: string | null;
+  updated_at?: string | null;
   created_at: string;
 }
 
 export interface RegistoAbastecimento {
   id: string;
   viatura_id: string;
-  registo_marcha_id?: string;
+  registo_marcha_id?: string | null;
   nip_responsavel: string;
   tipo_abastecimento: 'UNIDADE_MILITAR' | 'POSTO_COMERCIAL';
-  unidade_militar?: string;
-  posto_comercial_nome?: string;
-  latitude_posto?: number;
-  longitude_posto?: number;
+  unidade_militar?: string | null;
+  posto_comercial_nome?: string | null;
   litros: number;
-  valor_euros?: number;
+  valor_euros?: number | null;
   km_no_abastecimento: number;
   registado_at: string;
 }
@@ -60,6 +58,7 @@ export interface LocalItem {
   tipo: 'VIATURA' | 'CHAVE';
   is_predefinido: boolean;
   is_ativo: boolean;
+  created_at?: string;
 }
 
 export interface Pedido {
@@ -73,64 +72,49 @@ export interface Pedido {
   destino: string;
   motivo: string;
   necessita_reboque: boolean;
-  viatura_id?: string;
+  viatura_id?: string | null;
   estado_pedido: 'PENDENTE' | 'APROVADO' | 'REJEITADO' | 'CONCLUIDO';
   created_at: string;
 }
 
 export interface RegistoMarcha {
   id: string;
-  pedido_id?: string;
+  pedido_id?: string | null;
   viatura_id: string;
   nip_inicio: string;
-  nip_fim?: string;
-  trigrama_ou_condutor_inicio?: string;
-  trigrama_ou_condutor_fim?: string;
-  destino_funcao?: string;
+  nip_fim?: string | null;
+  trigrama_ou_condutor_inicio?: string | null;
+  trigrama_ou_condutor_fim?: string | null;
+  destino_funcao?: string | null;
+  fora_da_unidade?: boolean | null;
+  passageiros_trigramas?: string | null;
   km_inicial: number;
-  km_final?: number;
-  nivel_combustivel?: 'RESERVA' | '1/4' | '1/2' | '3/4' | 'CHEIO';
-  litros_abastecidos?: number;
-  valor_abastecido?: number;
-  localizacao_chave?: string;
-  localizacao_viatura?: string;
-  latitude_inicio?: number;
-  longitude_inicio?: number;
-  latitude_fecho?: number;
-  longitude_fecho?: number;
-  checklist_documentos?: boolean;
-  checklist_cartao?: boolean;
-  checklist_seguranca?: boolean;
-  necessita_limpeza?: boolean;
-  alerta_esquecimento_enviado?: boolean;
-  fechado_por_admin?: boolean;
+  km_final?: number | null;
+  nivel_combustivel?: 'RESERVA' | '1/4' | '1/2' | '3/4' | 'CHEIO' | null;
+  litros_abastecidos?: number | null;
+  valor_abastecido?: number | null;
+  localizacao_chave?: string | null;
+  localizacao_viatura?: string | null;
+  checklist_documentos?: boolean | null;
+  checklist_cartao?: boolean | null;
+  checklist_seguranca?: boolean | null;
+  necessita_limpeza?: boolean | null;
+  fechado_por_admin?: boolean | null;
   data_saida: string;
-  data_chegada?: string;
-}
-
-export interface HistoricoGps {
-  id: string;
-  viatura_id: string;
-  registo_marcha_id?: string;
-  nip_operador: string;
-  latitude: number;
-  longitude: number;
-  precisao_metros?: number;
-  tipo_evento: 'INICIO_MARCHA' | 'PING_PERCURSO' | 'FOTO_ODOMETRO' | 'INCIDENTE' | 'FIM_MARCHA';
-  registado_at: string;
+  data_chegada?: string | null;
+  updated_at?: string | null;
 }
 
 export interface Anomalia {
   id: string;
   viatura_id: string;
-  registo_marcha_id?: string;
+  registo_marcha_id?: string | null;
+  reportado_por?: string | null;
   descricao: string;
-  foto_url?: string;
-  latitude_incidente?: number;
-  longitude_incidente?: number;
+  foto_url?: string | null;
   gravidade: 'LEVE' | 'MODERADA' | 'GRAVE';
   estado_anomalia: 'PENDENTE' | 'EM_RESOLUCAO' | 'RESOLVIDO';
-  notas_logistica?: string;
+  notas_logistica?: string | null;
   created_at: string;
 }
 
@@ -143,13 +127,22 @@ export interface EmprestimoExterno {
   email_responsavel: string;
   data_inicio: string;
   data_fim_prevista: string;
-  data_devolucao_real?: string;
+  data_devolucao_real?: string | null;
   km_inicio: number;
-  km_fim?: number;
-  observacoes_inicial?: string;
-  observacoes_final?: string;
+  km_fim?: number | null;
+  observacoes_inicial?: string | null;
+  observacoes_final?: string | null;
   estado: 'ATIVO' | 'CONCLUIDO' | 'DEVOLVIDO';
-  criado_por_admin?: string;
+  criado_por_admin?: string | null;
+  created_at: string;
+}
+
+export interface FotoEmprestimo {
+  id: string;
+  emprestimo_id: string;
+  tipo_fase: 'INICIO' | 'DEVOLUCAO';
+  angulo_zona: 'FRENTE' | 'TRASEIRA' | 'ESQUERDA' | 'DIREITA' | 'INTERIOR' | 'PAINEL' | 'DANO';
+  foto_url: string;
   created_at: string;
 }
 
@@ -162,15 +155,15 @@ export interface UtilizadorLogistica {
   trigrama: string;
   password?: string;
   is_ativo: boolean;
-  ultimo_acesso?: string;
+  ultimo_acesso?: string | null;
   created_at?: string;
 }
 
-export interface FotoEmprestimo {
+export interface AuditoriaLog {
   id: string;
-  emprestimo_id: string;
-  tipo_fase: 'INICIO' | 'DEVOLUCAO';
-  angulo_zona: 'FRENTE' | 'TRASEIRA' | 'ESQUERDA' | 'DIREITA' | 'INTERIOR' | 'PAINEL' | 'DANO';
-  foto_url: string;
+  trigrama: string;
+  categoria: string;
+  acao: string;
+  detalhes: string;
   created_at: string;
 }

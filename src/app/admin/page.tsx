@@ -1,842 +1,1150 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import dynamic from 'next/dynamic';
+import React, { useState, useEffect, useCallback, Suspense } from 'react';
+import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import {
   Car,
   Clock,
   AlertTriangle,
   CheckCircle2,
-  XCircle,
-  Shield,
-  Fuel,
+  Sparkles,
   Wrench,
   Building,
-  Check,
-  Calendar as CalendarIcon,
-  ChevronLeft,
-  ChevronRight,
-  Filter,
-  User,
   MapPin,
-  Sparkles,
-  Truck,
-  Mail
+  Key,
+  Plus,
+  Edit2,
+  Trash2,
+  QrCode,
+  Printer,
+  Copy,
+  Check,
+  RotateCcw,
+  RefreshCw,
+  Fuel,
+  Calendar
 } from 'lucide-react';
-import { supabase, Viatura, Pedido, EmprestimoExterno } from '@/lib/supabase/client';
-import { MOCK_VIATURAS, MOCK_PEDIDOS } from '@/lib/mock-data';
-import { getStoredPedidos, saveFleetOverride, saveStoredPedido, updateStoredPedido, deleteStoredPedido, isReservationOverlapping, logAuditAction, getStoredEmprestimos } from '@/lib/utils/cookies';
+import { supabase, LocalItem, Viatura } from '@/lib/supabase/client';
+import { getAdminSession, UNIDADES_FORCA_AEREA } from '@/lib/utils/cookies';
+import {
+  fetchFleetSnapshot,
+  subscribeFleetChanges,
+  libertarViaturaAdmin,
+  registarAbastecimento,
+  registarAuditoria,
+  EnrichedViatura,
+  FleetSnapshot
+} from '@/lib/fleetService';
 
-const MapView = dynamic(() => import('@/components/MapView'), { ssr: false });
+type AdminTab = 'painel' | 'viaturas' | 'locais' | 'qrcodes';
 
-export default function AdminDashboardPage() {
-  const [viaturas, setViaturas] = useState<Viatura[]>(MOCK_VIATURAS);
-  const [pedidos, setPedidos] = useState<Pedido[]>([]);
-  const [emprestimos, setEmprestimos] = useState<EmprestimoExterno[]>([]);
+function AdminFrotaContent() {
+  const searchParams = useSearchParams();
+  const initialTab = (searchParams?.get('tab') as AdminTab) || 'painel';
+
+  const [tab, setTab] = useState<AdminTab>(
+    ['painel', 'viaturas', 'locais', 'qrcodes'].includes(initialTab) ? initialTab : 'painel'
+  );
+  const [snapshot, setSnapshot] = useState<FleetSnapshot | null>(null);
+  const [locais, setLocais] = useState<LocalItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
 
-  // Approval Modal state
-  const [approvingPedido, setApprovingPedido] = useState<Pedido | null>(null);
-  const [selectedViaturaIdForApproval, setSelectedViaturaIdForApproval] = useState<string>('');
+  // Modal Criar/Editar Viatura
+  const [vModalOpen, setVModalOpen] = useState<boolean>(false);
+  const [editingV, setEditingV] = useState<Viatura | null>(null);
+  const [vForm, setVForm] = useState({
+    matricula: '',
+    modelo: 'Nissan Navara 4x4',
+    num_lugares: 5,
+    tem_gancho_reboque: true,
+    km_atuais: 100000,
+    estado: 'DISPONIVEL' as Viatura['estado'],
+    localizacao_atual_viatura: 'Telheiro 991',
+    localizacao_atual_chave: 'Chaveiro 991',
+    qr_code_token: '',
+    km_proxima_revisao: 110000,
+    data_proxima_revisao: '2027-08-02'
+  });
 
-  // Calendar & Reservations view filter tabs: 'HOJE' | 'CALENDARIO' | 'PASSADAS' | 'TODAS'
-  const [reservasTab, setReservasTab] = useState<'HOJE' | 'CALENDARIO' | 'PASSADAS' | 'TODAS'>('HOJE');
+  // Modal Abastecimento Logística
+  const [refuelVtr, setRefuelVtr] = useState<EnrichedViatura | null>(null);
+  const [refuelTipo, setRefuelTipo] = useState<'UNIDADE_MILITAR' | 'POSTO_COMERCIAL'>('UNIDADE_MILITAR');
+  const [refuelUnidade, setRefuelUnidade] = useState<string>(UNIDADES_FORCA_AEREA[0]);
+  const [refuelPosto, setRefuelPosto] = useState<string>('');
+  const [refuelLitros, setRefuelLitros] = useState<number>(50);
+  const [refuelValor, setRefuelValor] = useState<number>(0);
+  const [refuelKm, setRefuelKm] = useState<number>(0);
 
-  // Calendar month selection state
-  const [currentCalendarDate, setCurrentCalendarDate] = useState<Date>(new Date());
-  const [selectedDayFilter, setSelectedDayFilter] = useState<string | null>(new Date().toISOString().split('T')[0]);
+  // Form Locais
+  const [localEditingId, setLocalEditingId] = useState<string | null>(null);
+  const [localNome, setLocalNome] = useState<string>('');
+  const [localTipo, setLocalTipo] = useState<'VIATURA' | 'CHAVE'>('VIATURA');
+  const [localPredef, setLocalPredef] = useState<boolean>(false);
 
-  const sanitizeViaturaKm = (v: Viatura): Viatura => {
-    let km = v.km_atuais;
-    if (v.matricula === 'AM-96-11' && km < 98620) km = 98620;
-    if (v.matricula === 'AM-96-12' && km < 105888) km = 105888;
-    if (v.matricula === 'AM-96-13' && km < 102614) km = 102614;
+  // QR Copy state
+  const [copiedToken, setCopiedToken] = useState<string | null>(null);
 
-    return { ...v, km_atuais: km };
+  const showToast = (type: 'ok' | 'err', msg: string) => {
+    setFeedback({ type, msg });
+    setTimeout(() => setFeedback(null), 4000);
   };
 
-  useEffect(() => {
-    async function loadDashboard() {
-      try {
-        const { data: vData } = await supabase.from('viaturas').select('*');
-        const { data: pData } = await supabase.from('pedidos').select('*').order('created_at', { ascending: false });
-        const { data: eData } = await supabase.from('emprestimos_externos').select('*').order('created_at', { ascending: false });
-
-        const localStored = getStoredPedidos();
-        const dbPedidos: Pedido[] = pData || [];
-
-        // Merge Supabase requests with local stored requests without duplicates
-        const combined = [...dbPedidos];
-        for (const loc of localStored) {
-          if (!combined.some((p) => p.id === loc.id || (p.nip === loc.nip && p.created_at === loc.created_at))) {
-            combined.push(loc);
-          }
-        }
-
-        // Merge external loans from Supabase and local storage
-        const remoteEmp = eData || [];
-        const localEmp = getStoredEmprestimos();
-        const empMap = new Map<string, EmprestimoExterno>();
-        remoteEmp.forEach((emp) => empMap.set(emp.id, emp));
-        localEmp.forEach((emp) => {
-          if (!empMap.has(emp.id)) {
-            empMap.set(emp.id, emp);
-          }
-        });
-        const mergedEmp = Array.from(empMap.values());
-
-        let fleet = vData && vData.length > 0 ? vData : MOCK_VIATURAS;
-        fleet = fleet.map((v) => {
-          const sanitized = sanitizeViaturaKm(v);
-
-          // Check if vehicle has an active external loan
-          const activeEmp = mergedEmp.find(
-            (e) => e.viatura_id === v.id && (e.estado === 'ATIVO' || (e as any).estado === 'ATIVO') && !e.data_devolucao_real
-          );
-
-          if (activeEmp) {
-            const isOverdue = new Date() > new Date(activeEmp.data_fim_prevista);
-            return {
-              ...sanitized,
-              estado: 'EMPRESTADA_EXTERNO',
-              _activeLoan: activeEmp,
-              _isLoanOverdue: isOverdue
-            } as any;
-          }
-
-          const hasApprovedBooking = combined.some(
-            (p) => p.viatura_id === v.id && p.estado_pedido === 'APROVADO'
-          );
-          if (hasApprovedBooking && sanitized.estado === 'DISPONIVEL') {
-            return { ...sanitized, estado: 'RESERVADA' };
-          }
-          return sanitized;
-        });
-
-        setViaturas(fleet);
-        setPedidos(combined);
-        setEmprestimos(mergedEmp);
-
-        if (fleet.length > 0) {
-          setSelectedViaturaIdForApproval(fleet[0].id);
-        }
-      } catch (err) {
-        console.error(err);
-        setViaturas(MOCK_VIATURAS.map(sanitizeViaturaKm));
-        setPedidos(getStoredPedidos());
-      } finally {
-        setLoading(false);
-      }
+  const loadAll = useCallback(async () => {
+    try {
+      const [snap, lRes] = await Promise.all([
+        fetchFleetSnapshot(),
+        supabase.from('locais').select('*').order('tipo', { ascending: true }).order('nome', { ascending: true })
+      ]);
+      setSnapshot(snap);
+      setLocais((lRes.data || []) as LocalItem[]);
+    } catch (err: any) {
+      showToast('err', err?.message || 'Erro ao carregar dados.');
+    } finally {
+      setLoading(false);
     }
-
-    loadDashboard();
   }, []);
 
-  // Open Approval Modal
-  const handleOpenApprovalModal = (p: Pedido) => {
-    setApprovingPedido(p);
-    // If request already has an assigned vehicle, select it. Otherwise select available or first
-    if (p.viatura_id && viaturas.some((v) => v.id === p.viatura_id)) {
-      setSelectedViaturaIdForApproval(p.viatura_id);
-    } else {
-      const rec = viaturas.find((v) => v.estado === 'DISPONIVEL') || viaturas[0];
-      if (rec) setSelectedViaturaIdForApproval(rec.id);
-    }
-  };
-
-  // Confirm Approval: Assign Vehicle & Change State to RESERVADA
-  const handleConfirmApproval = async () => {
-    if (!approvingPedido || !selectedViaturaIdForApproval) return;
-
-    const assignedVtr = viaturas.find((v) => v.id === selectedViaturaIdForApproval);
-    const updatedPedido = {
-      ...approvingPedido,
-      estado_pedido: 'APROVADO' as const,
-      viatura_id: selectedViaturaIdForApproval
+  useEffect(() => {
+    loadAll();
+    const unsub = subscribeFleetChanges(() => loadAll());
+    const interval = setInterval(loadAll, 60000);
+    return () => {
+      unsub();
+      clearInterval(interval);
     };
+  }, [loadAll]);
 
+  const viaturas = snapshot?.viaturas || [];
+  const alertas12h = viaturas.filter((v) => v.isOver12hWarning);
+  const emprestimosAtraso = viaturas.filter((v) => v.isLoanOverdue);
+  const pendentesPedidos = (snapshot?.pedidos || []).filter((p) => p.estado_pedido === 'PENDENTE').length;
+  const disponiveisCount = viaturas.filter((v) => v.estadoEfetivo === 'DISPONIVEL').length;
+  const emUsoCount = viaturas.filter((v) => v.estadoEfetivo === 'EM_USO').length;
+  const anomaliasCount = snapshot?.anomaliasPendentes.length || 0;
+
+  const adminTrigrama = getAdminSession().trigrama || 'ADMIN';
+
+  const handleForcarRecomendada = async (v: EnrichedViatura) => {
     try {
-      // 1. Update request status and assigned vehicle in Supabase
-      await supabase
-        .from('pedidos')
-        .update({
-          estado_pedido: 'APROVADO',
-          viatura_id: selectedViaturaIdForApproval
-        })
-        .eq('id', approvingPedido.id);
+      const nextVal = !v.is_forcada_recomendada;
+      await supabase.from('viaturas').update({ is_forcada_recomendada: false }).neq('id', v.id);
+      const { error } = await supabase.from('viaturas').update({ is_forcada_recomendada: nextVal }).eq('id', v.id);
+      if (error) throw error;
+      await registarAuditoria(
+        adminTrigrama,
+        'VIATURAS',
+        nextVal ? 'Forçar Recomendada' : 'Remover Recomendada Forçada',
+        `Viatura ${v.matricula}.`
+      );
+      showToast('ok', nextVal ? `${v.matricula} definida como viatura recomendada.` : 'Prioridade manual removida.');
+      loadAll();
+    } catch (err: any) {
+      showToast('err', err.message);
+    }
+  };
 
-      // 2. Change vehicle state to RESERVADA for the booking period
-      await supabase
-        .from('viaturas')
-        .update({
-          estado: 'RESERVADA'
-        })
-        .eq('id', selectedViaturaIdForApproval);
+  const handleToggleLimpeza = async (v: EnrichedViatura) => {
+    try {
+      const nextVal = !v.necessita_limpeza;
+      const update: Record<string, any> = { necessita_limpeza: nextVal };
+      if (!nextVal) {
+        update.data_ultima_limpeza = new Date().toISOString();
+        update.limpo_por_nip = adminTrigrama;
+      }
+      const { error } = await supabase.from('viaturas').update(update).eq('id', v.id);
+      if (error) throw error;
+      await registarAuditoria(
+        adminTrigrama,
+        'VIATURAS',
+        nextVal ? 'Marcar Limpeza Pendente' : 'Confirmar Viatura Limpa',
+        `Viatura ${v.matricula}.`
+      );
+      showToast('ok', nextVal ? `${v.matricula} marcada para limpeza.` : `${v.matricula} marcada como limpa.`);
+      loadAll();
+    } catch (err: any) {
+      showToast('err', err.message);
+    }
+  };
 
-      saveFleetOverride(selectedViaturaIdForApproval, { estado: 'RESERVADA' });
+  const handleLibertarViatura = async (v: EnrichedViatura) => {
+    if (!confirm(`Libertar a viatura ${v.matricula} e encerrar eventuais marchas em aberto?`)) return;
+    try {
+      await libertarViaturaAdmin(v.id, adminTrigrama);
+      await registarAuditoria(
+        adminTrigrama,
+        'VIATURAS',
+        'Libertação Manual de Viatura',
+        `Viatura ${v.matricula} colocada como DISPONIVEL pela logística.`
+      );
+      showToast('ok', `${v.matricula} libertada e marcada como DISPONÍVEL.`);
+      loadAll();
+    } catch (err: any) {
+      showToast('err', err.message);
+    }
+  };
 
-      // Update local storage pedido
-      updateStoredPedido(approvingPedido.id, {
-        estado_pedido: 'APROVADO',
-        viatura_id: selectedViaturaIdForApproval
+  const openCreateViatura = () => {
+    setEditingV(null);
+    setVForm({
+      matricula: '',
+      modelo: 'Nissan Navara 4x4',
+      num_lugares: 5,
+      tem_gancho_reboque: true,
+      km_atuais: 0,
+      estado: 'DISPONIVEL',
+      localizacao_atual_viatura: locais.find((l) => l.tipo === 'VIATURA' && l.is_predefinido)?.nome || 'Telheiro 991',
+      localizacao_atual_chave: locais.find((l) => l.tipo === 'CHAVE' && l.is_predefinido)?.nome || 'Chaveiro 991',
+      qr_code_token: `VTR-991-${String(viaturas.length + 1).padStart(2, '0')}`,
+      km_proxima_revisao: 110000,
+      data_proxima_revisao: '2027-08-02'
+    });
+    setVModalOpen(true);
+  };
+
+  const openEditViatura = (v: EnrichedViatura) => {
+    setEditingV(v);
+    setVForm({
+      matricula: v.matricula,
+      modelo: v.modelo,
+      num_lugares: v.num_lugares,
+      tem_gancho_reboque: v.tem_gancho_reboque,
+      km_atuais: v.km_atuais,
+      estado: v.estado,
+      localizacao_atual_viatura: v.localizacao_atual_viatura,
+      localizacao_atual_chave: v.localizacao_atual_chave,
+      qr_code_token: v.qr_code_token,
+      km_proxima_revisao: v.km_proxima_revisao || 110000,
+      data_proxima_revisao: v.data_proxima_revisao || '2027-08-02'
+    });
+    setVModalOpen(true);
+  };
+
+  const handleSaveViatura = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        matricula: vForm.matricula.trim().toUpperCase(),
+        modelo: vForm.modelo.trim(),
+        num_lugares: Number(vForm.num_lugares),
+        tem_gancho_reboque: vForm.tem_gancho_reboque,
+        km_atuais: Number(vForm.km_atuais),
+        estado: vForm.estado,
+        localizacao_atual_viatura: vForm.localizacao_atual_viatura.trim(),
+        localizacao_atual_chave: vForm.localizacao_atual_chave.trim(),
+        qr_code_token: vForm.qr_code_token.trim() || vForm.matricula.trim().toUpperCase(),
+        km_proxima_revisao: Number(vForm.km_proxima_revisao),
+        data_proxima_revisao: vForm.data_proxima_revisao
+      };
+
+      if (editingV) {
+        const { error } = await supabase.from('viaturas').update(payload).eq('id', editingV.id);
+        if (error) throw error;
+        await registarAuditoria(adminTrigrama, 'VIATURAS', 'Edição de Viatura', `Atualizada ${payload.matricula}.`);
+        showToast('ok', `Viatura ${payload.matricula} atualizada.`);
+      } else {
+        const { error } = await supabase.from('viaturas').insert([payload]);
+        if (error) throw error;
+        await registarAuditoria(adminTrigrama, 'VIATURAS', 'Nova Viatura', `Criada ${payload.matricula}.`);
+        showToast('ok', `Viatura ${payload.matricula} adicionada à frota.`);
+      }
+
+      setVModalOpen(false);
+      loadAll();
+    } catch (err: any) {
+      showToast('err', err.message || 'Erro ao gravar viatura.');
+    }
+  };
+
+  const handleDeleteViatura = async (v: EnrichedViatura) => {
+    if (!confirm(`Apagar permanentemente a viatura ${v.matricula}? Esta ação remove também o histórico ligado.`)) return;
+    try {
+      const { error } = await supabase.from('viaturas').delete().eq('id', v.id);
+      if (error) throw error;
+      await registarAuditoria(adminTrigrama, 'VIATURAS', 'Eliminação de Viatura', `Removida ${v.matricula}.`);
+      showToast('ok', `Viatura ${v.matricula} removida.`);
+      loadAll();
+    } catch (err: any) {
+      showToast('err', err.message);
+    }
+  };
+
+  const handleAdminRefuel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!refuelVtr) return;
+    try {
+      await registarAbastecimento({
+        viaturaId: refuelVtr.id,
+        nipResponsavel: adminTrigrama,
+        tipoAbastecimento: refuelTipo,
+        unidadeMilitar: refuelUnidade,
+        postoComercialNome: refuelPosto,
+        litros: refuelLitros,
+        valorEuros: refuelValor,
+        kmNoAbastecimento: refuelKm || refuelVtr.km_atuais
       });
-
-      // Update state locally
-      setPedidos((prev) => prev.map((p) => (p.id === approvingPedido.id ? updatedPedido : p)));
-      setViaturas((prev) =>
-        prev.map((v) => (v.id === selectedViaturaIdForApproval ? { ...v, estado: 'RESERVADA' } : v))
+      await registarAuditoria(
+        adminTrigrama,
+        'VIATURAS',
+        'Abastecimento Registado',
+        `${refuelVtr.matricula}: ${refuelLitros}L (${refuelValor}€).`
       );
-
-      const qrToken = assignedVtr?.qr_code_token || 'VTR-991-01';
-      const linkMarcha = typeof window !== 'undefined' ? `${window.location.origin}/chave/${qrToken}` : `http://localhost:3000/chave/${qrToken}`;
-
-      // 3. Dispatch Email notification to applicant
-      fetch('/api/emails', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tipo: 'APROVACAO_PEDIDO',
-          emailDestinatario: approvingPedido.email,
-          nome: approvingPedido.nome_utilizador,
-          destino: approvingPedido.destino,
-          matricula: assignedVtr?.matricula || 'Nissan Navara 4x4',
-          qrToken,
-          linkMarcha
-        })
-      }).catch(console.error);
-
-      alert(`Pedido aprovado com sucesso! Viatura ${assignedVtr?.matricula} atribuída e estado alterado para RESERVADA.`);
-      logAuditAction(
-        'RESERVAS',
-        'Aprovação de Pedido',
-        `Aprovou pedido de ${approvingPedido.nome_utilizador} [NIP: ${approvingPedido.nip}] com atribuição da viatura ${assignedVtr?.matricula || 'Navara'}.`
-      );
-      setApprovingPedido(null);
-    } catch (err) {
-      console.error(err);
+      showToast('ok', `Abastecimento de ${refuelLitros}L registado em ${refuelVtr.matricula}.`);
+      setRefuelVtr(null);
+    } catch (err: any) {
+      showToast('err', err.message);
     }
   };
 
-  const handleRejeitarPedido = async (id: string) => {
+  const handleSaveLocal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!localNome.trim()) return;
     try {
-      const targetP = pedidos.find((p) => p.id === id);
-      await supabase.from('pedidos').update({ estado_pedido: 'REJEITADO' }).eq('id', id);
-      updateStoredPedido(id, { estado_pedido: 'REJEITADO' });
-      setPedidos((prev) => prev.map((p) => (p.id === id ? { ...p, estado_pedido: 'REJEITADO' } : p)));
-      logAuditAction(
-        'RESERVAS',
-        'Rejeição de Pedido',
-        `Rejeitou o pedido de ${targetP?.nome_utilizador || id}.`
-      );
-    } catch (err) {
-      console.error(err);
+      if (localPredef) {
+        await supabase.from('locais').update({ is_predefinido: false }).eq('tipo', localTipo);
+      }
+      if (localEditingId) {
+        const { error } = await supabase
+          .from('locais')
+          .update({ nome: localNome.trim(), tipo: localTipo, is_predefinido: localPredef })
+          .eq('id', localEditingId);
+        if (error) throw error;
+        showToast('ok', 'Local atualizado.');
+      } else {
+        const { error } = await supabase
+          .from('locais')
+          .insert([{ nome: localNome.trim(), tipo: localTipo, is_predefinido: localPredef, is_ativo: true }]);
+        if (error) throw error;
+        showToast('ok', 'Novo local adicionado.');
+      }
+      setLocalEditingId(null);
+      setLocalNome('');
+      setLocalPredef(false);
+      loadAll();
+    } catch (err: any) {
+      showToast('err', err.message);
     }
   };
 
-  // Metrics
-  const totalDisponiveis = viaturas.filter((v) => v.estado === 'DISPONIVEL').length;
-  const totalReservadas = viaturas.filter((v) => v.estado === 'RESERVADA').length;
-  const totalEmUso = viaturas.filter((v) => v.estado === 'EM_USO').length;
-  const totalEmprestadas = viaturas.filter((v) => v.estado === 'EMPRESTADA_EXTERNO').length;
-  const totalManutencao = viaturas.filter((v) => v.estado === 'MANUTENCAO').length;
-
-  const pedidosPendentes = pedidos.filter((p) => p.estado_pedido === 'PENDENTE');
-
-  // Date Filtering for Agenda & History
-  const todayIso = new Date().toISOString().split('T')[0];
-
-  const reservasHoje = pedidos.filter((p) => {
-    if (p.estado_pedido !== 'APROVADO' && p.estado_pedido !== 'CONCLUIDO') return false;
-    const startStr = p.data_inicio.split('T')[0];
-    const endStr = p.data_fim.split('T')[0];
-    return startStr === todayIso || endStr === todayIso;
-  });
-
-  const reservasPassadas = pedidos.filter((p) => {
-    const endStr = p.data_fim.split('T')[0];
-    return endStr < todayIso || p.estado_pedido === 'CONCLUIDO' || p.estado_pedido === 'REJEITADO';
-  });
-
-  // Calendar Calculations
-  const year = currentCalendarDate.getFullYear();
-  const month = currentCalendarDate.getMonth(); // 0-indexed
-  const monthName = currentCalendarDate.toLocaleDateString('pt-PT', { month: 'long', year: 'numeric' });
-
-  const firstDayOfMonth = new Date(year, month, 1).getDay(); // 0 is Sunday
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
-
-  const handlePrevMonth = () => {
-    setCurrentCalendarDate(new Date(year, month - 1, 1));
+  const handleDeleteLocal = async (id: string, nome: string) => {
+    if (!confirm(`Remover o local "${nome}"?`)) return;
+    try {
+      const { error } = await supabase.from('locais').delete().eq('id', id);
+      if (error) throw error;
+      showToast('ok', `Local "${nome}" removido.`);
+      loadAll();
+    } catch (err: any) {
+      showToast('err', err.message);
+    }
   };
 
-  const handleNextMonth = () => {
-    setCurrentCalendarDate(new Date(year, month + 1, 1));
+  const handleCopyQrUrl = (token: string) => {
+    const url = `${window.location.origin}/chave/${token}`;
+    navigator.clipboard.writeText(url);
+    setCopiedToken(token);
+    setTimeout(() => setCopiedToken(null), 2000);
   };
 
   return (
     <div className="space-y-6">
-      {/* OVERDUE EXTERNAL LOANS ALERT BANNERS */}
-      {viaturas.filter((v: any) => v._activeLoan && v._isLoanOverdue).map((v: any) => {
-        const emp = v._activeLoan;
-        return (
-          <div key={emp.id} className="p-4 rounded-2xl bg-rose-950/90 border border-rose-500/80 text-rose-200 text-xs font-mono space-y-2 shadow-xl animate-pulse">
-            <div className="flex items-center justify-between font-bold text-rose-300 border-b border-rose-800 pb-1">
-              <span className="flex items-center space-x-2 text-sm">
-                <AlertTriangle className="w-5 h-5 text-rose-400" />
-                <span>🚨 ALERTA: CEDÊNCIA EXTERNA EM ATRASO — {emp.entidade_externa}</span>
-              </span>
-              <span className="px-2.5 py-0.5 rounded bg-rose-900 text-white font-mono text-[10px] font-bold uppercase">
-                Prazo de Devolução Expirado
-              </span>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <div>
-                <span className="text-slate-400 block text-[10px]">VIATURA CEDIDA:</span>
-                <strong className="text-white text-sm">{v.matricula} ({v.modelo})</strong>
-              </div>
-              <div>
-                <span className="text-slate-400 block text-[10px]">RESPONSÁVEL EXTERNO:</span>
-                <span className="text-white font-bold">{emp.nome_responsavel} ({emp.contacto_responsavel})</span>
-              </div>
-              <div>
-                <span className="text-slate-400 block text-[10px]">DATA/HORA LIMITE DEVOLUÇÃO:</span>
-                <strong className="text-rose-300 font-bold">{new Date(emp.data_fim_prevista).toLocaleString('pt-PT')}</strong>
-              </div>
-            </div>
-          </div>
-        );
-      })}
-
-      {/* Metric Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-        <div className="p-4 rounded-xl glass-card border border-emerald-500/30">
-          <div className="flex items-center justify-between text-emerald-400">
-            <span className="text-[11px] font-mono font-bold uppercase">Disponíveis</span>
-            <Car className="w-4 h-4" />
-          </div>
-          <span className="text-2xl font-black text-white font-mono mt-1 block">{totalDisponiveis}</span>
+      {/* Sub-navegação do Módulo 1 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+        <div className="flex flex-wrap gap-2">
+          {(
+            [
+              { id: 'painel', label: 'Painel ao Vivo', icon: Sparkles },
+              { id: 'viaturas', label: `Gerir Viaturas (${viaturas.length})`, icon: Car },
+              { id: 'locais', label: `Locais (${locais.length})`, icon: MapPin },
+              { id: 'qrcodes', label: 'Etiquetas QR / NFC', icon: QrCode }
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setTab(item.id)}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center space-x-1.5 border transition-colors ${
+                  tab === item.id
+                    ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
         </div>
 
-        <div className="p-4 rounded-xl glass-card border border-amber-500/30">
-          <div className="flex items-center justify-between text-amber-400">
-            <span className="text-[11px] font-mono font-bold uppercase">Reservadas</span>
-            <CalendarIcon className="w-4 h-4" />
-          </div>
-          <span className="text-2xl font-black text-white font-mono mt-1 block">{totalReservadas}</span>
-        </div>
-
-        <div className="p-4 rounded-xl glass-card border border-blue-500/30">
-          <div className="flex items-center justify-between text-blue-400">
-            <span className="text-[11px] font-mono font-bold uppercase">Em Uso (Marcha)</span>
-            <Clock className="w-4 h-4" />
-          </div>
-          <span className="text-2xl font-black text-white font-mono mt-1 block">{totalEmUso}</span>
-        </div>
-
-        <div className="p-4 rounded-xl glass-card border border-purple-500/30">
-          <div className="flex items-center justify-between text-purple-400">
-            <span className="text-[11px] font-mono font-bold uppercase">Empréstimos</span>
-            <Building className="w-4 h-4" />
-          </div>
-          <span className="text-2xl font-black text-white font-mono mt-1 block">{totalEmprestadas}</span>
-        </div>
-
-        <div className="p-4 rounded-xl glass-card border border-rose-500/30 col-span-2 sm:col-span-1">
-          <div className="flex items-center justify-between text-rose-400">
-            <span className="text-[11px] font-mono font-bold uppercase">Manutenção</span>
-            <Wrench className="w-4 h-4" />
-          </div>
-          <span className="text-2xl font-black text-white font-mono mt-1 block">{totalManutencao}</span>
-        </div>
+        <button
+          onClick={loadAll}
+          className="px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 flex items-center space-x-1.5"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>Atualizar</span>
+        </button>
       </div>
 
-      {/* Realtime GPS Fleet Map */}
-      <div className="p-5 rounded-2xl glass-panel space-y-3 border border-slate-800">
-        <h2 className="text-sm font-bold text-slate-200 uppercase tracking-wider flex items-center space-x-2">
-          <Car className="w-4 h-4 text-emerald-400" />
-          <span>Localização GPS da Frota em Tempo Real</span>
-        </h2>
-        <MapView viaturas={viaturas} />
-      </div>
-
-      {/* PENDING REQUESTS SECTION */}
-      <div className="p-5 rounded-2xl glass-panel space-y-4 border-2 border-amber-500/40 shadow-xl">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <div>
-            <h2 className="text-sm font-bold text-amber-400 uppercase tracking-wider flex items-center space-x-2">
-              <Clock className="w-4 h-4" />
-              <span>Pedidos de Viatura Pendentes de Validação ({pedidosPendentes.length})</span>
-            </h2>
-            <p className="text-xs text-slate-400">
-              Ao aprovar um pedido, atribua a viatura ao utilizador e o estado passará automaticamente para RESERVADA.
-            </p>
-          </div>
+      {feedback && (
+        <div
+          className={`p-3.5 rounded-xl text-xs font-semibold border print:hidden ${
+            feedback.type === 'ok'
+              ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-200'
+              : 'bg-rose-950/70 border-rose-500/50 text-rose-200'
+          }`}
+        >
+          {feedback.msg}
         </div>
+      )}
 
-        {pedidosPendentes.length === 0 ? (
-          <p className="text-xs text-slate-500 font-mono py-4 text-center">Nenhum pedido pendente de aprovação no momento.</p>
-        ) : (
-          <div className="space-y-3">
-            {pedidosPendentes.map((p) => (
-              <div key={p.id} className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-                <div className="space-y-1 text-xs">
-                  <div className="flex items-center space-x-2">
-                    <span className="font-bold text-slate-100">{p.posto} {p.nome_utilizador}</span>
-                    <span className="font-mono text-emerald-400">[{p.nip}]</span>
-                    {p.necessita_reboque && (
-                      <span className="px-2 py-0.5 rounded text-[10px] bg-amber-950 text-amber-300 font-bold border border-amber-500/40">
-                        REBOQUE SOLICITADO
-                      </span>
-                    )}
+      {loading ? (
+        <div className="py-16 text-center text-xs font-mono text-slate-400">A carregar frota...</div>
+      ) : (
+        <>
+          {/* TAB 1: PAINEL AO VIVO */}
+          {tab === 'painel' && (
+            <div className="space-y-6">
+              {/* KPIs */}
+              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+                <div className="p-4 rounded-xl glass-card border border-emerald-500/30">
+                  <span className="text-[10px] font-mono text-slate-400 uppercase">Disponíveis</span>
+                  <span className="text-2xl font-black text-emerald-400 font-mono block">{disponiveisCount}</span>
+                </div>
+                <div className="p-4 rounded-xl glass-card border border-blue-500/30">
+                  <span className="text-[10px] font-mono text-slate-400 uppercase">Em Uso</span>
+                  <span className="text-2xl font-black text-blue-400 font-mono block">{emUsoCount}</span>
+                </div>
+                <div
+                  className={`p-4 rounded-xl glass-card border ${
+                    alertas12h.length > 0 ? 'border-orange-500/80 bg-orange-950/40' : 'border-slate-800'
+                  }`}
+                >
+                  <span className="text-[10px] font-mono text-orange-300 uppercase">Alerta +12h</span>
+                  <span className="text-2xl font-black text-orange-400 font-mono block">{alertas12h.length}</span>
+                </div>
+                <Link
+                  href="/admin/reservas"
+                  className="p-4 rounded-xl glass-card border border-amber-500/30 hover:border-amber-400 transition-colors"
+                >
+                  <span className="text-[10px] font-mono text-slate-400 uppercase">Pedidos Pendentes</span>
+                  <span className="text-2xl font-black text-amber-400 font-mono block">{pendentesPedidos}</span>
+                </Link>
+                <Link
+                  href="/admin/anomalias"
+                  className="p-4 rounded-xl glass-card border border-rose-500/30 hover:border-rose-400 transition-colors"
+                >
+                  <span className="text-[10px] font-mono text-slate-400 uppercase">Anomalias Abertas</span>
+                  <span className="text-2xl font-black text-rose-400 font-mono block">{anomaliasCount}</span>
+                </Link>
+              </div>
+
+              {/* Alertas Críticos (+12h em uso sem reserva & Empréstimos em atraso) */}
+              {alertas12h.length > 0 && (
+                <div className="p-4 rounded-2xl bg-orange-950/60 border-2 border-orange-500/80 space-y-3">
+                  <div className="flex items-center space-x-2 text-orange-300 font-bold text-sm">
+                    <Clock className="w-5 h-5 text-orange-400" />
+                    <span>Viaturas em Uso há Mais de 12 Horas (sem alterações nem reserva ativa)</span>
                   </div>
-                  <p className="text-slate-300"><span className="text-slate-500">Destino:</span> {p.destino}</p>
-                  <p className="text-slate-400"><span className="text-slate-500">Motivo:</span> {p.motivo}</p>
-                  <p className="text-amber-300 font-mono">
-                    Período: {new Date(p.data_inicio).toLocaleString()} ➔ {new Date(p.data_fim).toLocaleString()}
-                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {alertas12h.map((v) => (
+                      <div
+                        key={v.id}
+                        className="p-3 rounded-xl bg-slate-950/70 border border-orange-500/50 flex items-center justify-between gap-3"
+                      >
+                        <div className="text-xs">
+                          <span className="font-mono font-black text-base text-orange-300">{v.matricula}</span>
+                          <p className="text-slate-200 font-semibold">
+                            Condutor: {v.condutorAtual || 'N/D'} &bull; Há {v.durationInUseLabel}
+                          </p>
+                          <p className="text-[11px] text-slate-400">
+                            {v.activeMarcha?.destino_funcao || 'Sem destino registado'}
+                          </p>
+                        </div>
+                        <button
+                          onClick={() => handleLibertarViatura(v)}
+                          className="px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold flex items-center space-x-1 flex-shrink-0"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Libertar</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
                 </div>
+              )}
 
-                <div className="flex items-center space-x-2 w-full sm:w-auto">
-                  <button
-                    onClick={() => handleOpenApprovalModal(p)}
-                    className="flex-1 sm:flex-initial px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center justify-center space-x-1 shadow-md shadow-emerald-950"
-                  >
-                    <Check className="w-4 h-4" />
-                    <span>Aprovar & Atribuir Viatura</span>
-                  </button>
-
-                  <button
-                    onClick={() => handleRejeitarPedido(p.id)}
-                    className="flex-1 sm:flex-initial px-4 py-2 rounded-lg bg-rose-950 hover:bg-rose-900 border border-rose-800 text-rose-300 font-bold text-xs flex items-center justify-center space-x-1"
-                  >
-                    <XCircle className="w-4 h-4" />
-                    <span>Rejeitar</span>
-                  </button>
+              {emprestimosAtraso.length > 0 && (
+                <div className="p-4 rounded-2xl bg-rose-950/60 border-2 border-rose-500/80 space-y-2">
+                  <div className="flex items-center space-x-2 text-rose-300 font-bold text-sm">
+                    <AlertTriangle className="w-5 h-5 text-rose-400 animate-pulse" />
+                    <span>Cedências Externas em Atraso ({emprestimosAtraso.length})</span>
+                  </div>
+                  {emprestimosAtraso.map((v) => (
+                    <div key={v.id} className="text-xs text-rose-200 flex items-center justify-between">
+                      <span>
+                        <strong>{v.matricula}</strong> &mdash; {v.activeLoan?.entidade_externa} (previsto:{' '}
+                        {v.activeLoan ? new Date(v.activeLoan.data_fim_prevista).toLocaleString('pt-PT') : ''})
+                      </span>
+                      <Link href="/admin/emprestimos" className="underline font-bold text-rose-300">
+                        Gerir Cedência
+                      </Link>
+                    </div>
+                  ))}
                 </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+              )}
 
-      {/* AGENDA, CALENDAR & RESERVATIONS HISTORY SECTION */}
-      <div className="p-5 rounded-2xl glass-panel space-y-5 border border-slate-800">
-        <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-slate-800 pb-3">
-          <div>
-            <h2 className="text-sm font-bold text-slate-100 uppercase tracking-wider flex items-center space-x-2">
-              <CalendarIcon className="w-4 h-4 text-emerald-400" />
-              <span>Agenda de Reservas & Calendário Operacional</span>
-            </h2>
-            <p className="text-xs text-slate-400">
-              Consulte as reservas ativas para hoje, navegue no calendário mensal e aceda ao histórico completo.
-            </p>
-          </div>
+              {/* Grelha Operacional das Viaturas */}
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {viaturas.map((v) => (
+                  <div
+                    key={v.id}
+                    className={`p-5 rounded-2xl border space-y-3 ${
+                      v.isOver12hWarning
+                        ? 'bg-orange-950/40 border-orange-500/80'
+                        : 'glass-panel border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="font-mono font-black text-xl text-white">{v.matricula}</span>
+                        <p className="text-xs text-slate-400">{v.modelo}</p>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded border text-[10px] font-mono font-bold ${
+                          v.isOver12hWarning
+                            ? 'bg-orange-500/20 text-orange-300 border-orange-500/60'
+                            : v.estadoEfetivo === 'DISPONIVEL'
+                            ? 'bg-emerald-950 text-emerald-300 border-emerald-700'
+                            : v.estadoEfetivo === 'EM_USO'
+                            ? 'bg-blue-950 text-blue-300 border-blue-700'
+                            : 'bg-rose-950 text-rose-300 border-rose-700'
+                        }`}
+                      >
+                        {v.isOver12hWarning ? `+12H (${v.durationInUseLabel})` : v.estadoEfetivo}
+                      </span>
+                    </div>
 
-          {/* View Filter Tabs */}
-          <div className="flex items-center space-x-1 bg-slate-900 p-1 rounded-xl border border-slate-800 font-mono text-xs">
-            <button
-              onClick={() => setReservasTab('HOJE')}
-              className={`px-3 py-1.5 rounded-lg font-bold transition-all ${
-                reservasTab === 'HOJE' ? 'bg-emerald-600 text-white shadow-md' : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Hoje ({reservasHoje.length})
-            </button>
-
-            <button
-              onClick={() => setReservasTab('CALENDARIO')}
-              className={`px-3 py-1.5 rounded-lg font-bold transition-all ${
-                reservasTab === 'CALENDARIO' ? 'bg-emerald-600 text-white shadow-md' : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Calendário Mensal
-            </button>
-
-            <button
-              onClick={() => setReservasTab('PASSADAS')}
-              className={`px-3 py-1.5 rounded-lg font-bold transition-all ${
-                reservasTab === 'PASSADAS' ? 'bg-emerald-600 text-white shadow-md' : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Reservas Passadas ({reservasPassadas.length})
-            </button>
-
-            <button
-              onClick={() => setReservasTab('TODAS')}
-              className={`px-3 py-1.5 rounded-lg font-bold transition-all ${
-                reservasTab === 'TODAS' ? 'bg-emerald-600 text-white shadow-md' : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Todas ({pedidos.length})
-            </button>
-          </div>
-        </div>
-
-        {/* TAB 1: RESERVAS DE HOJE */}
-        {reservasTab === 'HOJE' && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between text-xs font-mono text-slate-400">
-              <span>📅 Data Atual: <strong className="text-emerald-400">{new Date().toLocaleDateString('pt-PT')}</strong></span>
-              <span>Total de reservas hoje: <strong className="text-emerald-400">{reservasHoje.length}</strong></span>
-            </div>
-
-            {reservasHoje.length === 0 ? (
-              <p className="text-xs text-slate-500 font-mono py-6 text-center border border-dashed border-slate-800 rounded-xl">
-                Sem reservas de viatura agendadas para o dia de hoje.
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {reservasHoje.map((res) => {
-                  const assignedVtr = viaturas.find((v) => v.id === res.viatura_id);
-
-                  return (
-                    <div key={res.id} className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
-                      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 border-b border-slate-800 pb-2">
-                        <div className="flex items-center space-x-2">
-                          <span className="font-bold text-slate-100 text-sm">{res.posto} {res.nome_utilizador}</span>
-                          <span className="font-mono text-emerald-400 text-xs">[{res.nip}]</span>
-                          <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-950 text-emerald-300 border border-emerald-800">
-                            {res.estado_pedido}
+                    <div className="text-xs font-mono space-y-1 text-slate-300">
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Odómetro:</span>
+                        <span className="font-bold text-emerald-400">{v.km_atuais.toLocaleString()} KM</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">{v.estadoEfetivo === 'EM_USO' ? 'Condutor:' : 'Chave:'}</span>
+                        <span className="font-semibold">
+                          {v.estadoEfetivo === 'EM_USO' ? v.condutorAtual || 'N/D' : v.localizacao_atual_chave}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Estacionamento:</span>
+                        <span>{v.localizacao_atual_viatura}</span>
+                      </div>
+                      {v.estadoEfetivo === 'EM_USO' && v.durationInUseLabel && (
+                        <div className="flex justify-between">
+                          <span className="text-slate-500">Tempo em uso:</span>
+                          <span className={v.isOver12hWarning ? 'text-orange-300 font-bold' : 'text-blue-300'}>
+                            {v.durationInUseLabel}
                           </span>
                         </div>
+                      )}
+                      {v.activeReservation && (
+                        <div className="flex items-center space-x-1 text-amber-300 pt-1">
+                          <Calendar className="w-3.5 h-3.5" />
+                          <span className="truncate">
+                            Reserva: {v.activeReservation.posto} {v.activeReservation.nome_utilizador}
+                          </span>
+                        </div>
+                      )}
+                    </div>
 
-                        {assignedVtr && (
-                          <div className="flex items-center space-x-1 font-mono text-xs bg-slate-950 px-2.5 py-1 rounded border border-slate-700">
-                            <Car className="w-3.5 h-3.5 text-emerald-400" />
-                            <span className="text-slate-400">Viatura:</span>
-                            <strong className="text-white">{assignedVtr.matricula} ({assignedVtr.modelo})</strong>
+                    <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-800">
+                      <button
+                        onClick={() => handleForcarRecomendada(v)}
+                        className={`px-2.5 py-1 rounded text-[11px] font-bold border ${
+                          v.is_forcada_recomendada
+                            ? 'bg-emerald-600 text-white border-emerald-400'
+                            : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-white'
+                        }`}
+                      >
+                        {v.is_forcada_recomendada ? '★ Recomendada' : 'Forçar Rec.'}
+                      </button>
+
+                      <button
+                        onClick={() => handleToggleLimpeza(v)}
+                        className={`px-2.5 py-1 rounded text-[11px] font-bold border ${
+                          v.necessita_limpeza
+                            ? 'bg-amber-600/30 text-amber-300 border-amber-500/50'
+                            : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-white'
+                        }`}
+                      >
+                        {v.necessita_limpeza ? 'Marcar Limpa' : 'Sinalizar Suja'}
+                      </button>
+
+                      {v.estadoEfetivo !== 'DISPONIVEL' && (
+                        <button
+                          onClick={() => handleLibertarViatura(v)}
+                          className="px-2.5 py-1 rounded text-[11px] font-bold bg-blue-950 text-blue-300 border border-blue-700 hover:bg-blue-900"
+                        >
+                          Libertar
+                        </button>
+                      )}
+
+                      <Link
+                        href={`/chave/${v.qr_code_token}`}
+                        className="ml-auto px-2.5 py-1 rounded text-[11px] font-bold bg-slate-800 hover:bg-slate-700 text-slate-200"
+                      >
+                        Abrir
+                      </Link>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: GERIR VIATURAS */}
+          {tab === 'viaturas' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-slate-200 uppercase">Gestão Completa da Frota</h2>
+                <button
+                  onClick={openCreateViatura}
+                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center space-x-1.5"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Nova Viatura</span>
+                </button>
+              </div>
+
+              <div className="overflow-x-auto rounded-2xl glass-panel border border-slate-800">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-900/90 text-slate-400 font-mono uppercase">
+                    <tr>
+                      <th className="px-4 py-3">Matrícula / Modelo</th>
+                      <th className="px-4 py-3">Estado</th>
+                      <th className="px-4 py-3">KM / Revisão</th>
+                      <th className="px-4 py-3">Local / Chave</th>
+                      <th className="px-4 py-3 text-right">Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800">
+                    {viaturas.map((v) => (
+                      <tr key={v.id} className={v.isOver12hWarning ? 'bg-orange-950/30' : 'hover:bg-slate-900/40'}>
+                        <td className="px-4 py-3">
+                          <span className="font-mono font-black text-white">{v.matricula}</span>
+                          <span className="block text-slate-400">
+                            {v.modelo} &bull; {v.num_lugares} lug. {v.tem_gancho_reboque ? '• Reboque' : ''}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 font-mono">
+                          <span
+                            className={`px-2 py-0.5 rounded border text-[10px] font-bold ${
+                              v.isOver12hWarning
+                                ? 'bg-orange-500/20 text-orange-300 border-orange-500/60'
+                                : v.estadoEfetivo === 'DISPONIVEL'
+                                ? 'bg-emerald-950 text-emerald-300 border-emerald-700'
+                                : v.estadoEfetivo === 'EM_USO'
+                                ? 'bg-blue-950 text-blue-300 border-blue-700'
+                                : 'bg-rose-950 text-rose-300 border-rose-700'
+                            }`}
+                          >
+                            {v.isOver12hWarning ? `+12H (${v.durationInUseLabel})` : v.estadoEfetivo}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 font-mono">
+                          <span className="text-emerald-400 font-bold">{v.km_atuais.toLocaleString()} km</span>
+                          <span className="block text-[10px] text-slate-400">
+                            Rev: {(v.km_proxima_revisao || 0).toLocaleString()} km | {v.data_proxima_revisao || '—'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className="block text-slate-200">{v.localizacao_atual_viatura}</span>
+                          <span className="text-[11px] text-slate-400">
+                            Chave: {v.estadoEfetivo === 'EM_USO' ? v.condutorAtual || 'N/D' : v.localizacao_atual_chave}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <div className="inline-flex items-center space-x-1.5">
+                            <button
+                              onClick={() => {
+                                setRefuelVtr(v);
+                                setRefuelKm(v.km_atuais);
+                              }}
+                              title="Registar Abastecimento"
+                              className="p-1.5 rounded-lg bg-amber-950 text-amber-300 border border-amber-700/60 hover:bg-amber-900"
+                            >
+                              <Fuel className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={() => openEditViatura(v)}
+                              title="Editar Viatura"
+                              className="p-1.5 rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={() => handleDeleteViatura(v)}
+                              title="Eliminar Viatura"
+                              className="p-1.5 rounded-lg bg-rose-950 text-rose-300 border border-rose-700/60 hover:bg-rose-900"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
-                        )}
-                      </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-300 font-mono">
-                        <div>
-                          <span className="text-slate-500">Destino:</span> <strong className="text-white">{res.destino}</strong>
-                        </div>
-                        <div>
-                          <span className="text-slate-500">Horário:</span>{' '}
-                          <strong className="text-amber-300">
-                            {new Date(res.data_inicio).toLocaleTimeString().slice(0, 5)} ➔ {new Date(res.data_fim).toLocaleTimeString().slice(0, 5)}
-                          </strong>
-                        </div>
-                        <div className="sm:col-span-2">
-                          <span className="text-slate-500">Motivo:</span> <span className="text-slate-400">{res.motivo}</span>
-                        </div>
-                      </div>
+          {/* TAB 3: LOCAIS (PARQUE & CHAVEIRO) */}
+          {tab === 'locais' && (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <form
+                onSubmit={handleSaveLocal}
+                className="p-5 rounded-2xl glass-panel border border-slate-800 space-y-4 h-fit"
+              >
+                <h2 className="text-sm font-bold text-white uppercase">
+                  {localEditingId ? 'Editar Local' : 'Adicionar Novo Local'}
+                </h2>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Nome do Local *</label>
+                  <input
+                    type="text"
+                    required
+                    value={localNome}
+                    onChange={(e) => setLocalNome(e.target.value)}
+                    placeholder="Ex: Telheiro 991 ou Chaveiro 991"
+                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Tipo</label>
+                  <select
+                    value={localTipo}
+                    onChange={(e) => setLocalTipo(e.target.value as 'VIATURA' | 'CHAVE')}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-sm"
+                  >
+                    <option value="VIATURA">Estacionamento de Viatura</option>
+                    <option value="CHAVE">Local de Chaveiro</option>
+                  </select>
+                </div>
+                <label className="flex items-center space-x-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={localPredef}
+                    onChange={(e) => setLocalPredef(e.target.checked)}
+                    className="accent-emerald-500"
+                  />
+                  <span>Definir como opção pré-definida</span>
+                </label>
+                <div className="flex gap-2">
+                  <button
+                    type="submit"
+                    className="flex-1 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold uppercase"
+                  >
+                    {localEditingId ? 'Atualizar' : 'Adicionar'}
+                  </button>
+                  {localEditingId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLocalEditingId(null);
+                        setLocalNome('');
+                        setLocalPredef(false);
+                      }}
+                      className="px-3 py-2.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-bold"
+                    >
+                      Cancelar
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              <div className="lg:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {(['VIATURA', 'CHAVE'] as const).map((tipo) => (
+                  <div key={tipo} className="p-4 rounded-2xl glass-panel border border-slate-800 space-y-3">
+                    <h3 className="text-xs font-mono font-bold text-emerald-400 uppercase flex items-center space-x-1.5">
+                      {tipo === 'VIATURA' ? <Car className="w-4 h-4" /> : <Key className="w-4 h-4" />}
+                      <span>{tipo === 'VIATURA' ? 'Estacionamentos' : 'Chaveiros'}</span>
+                    </h3>
+                    <div className="space-y-2">
+                      {locais
+                        .filter((l) => l.tipo === tipo)
+                        .map((l) => (
+                          <div
+                            key={l.id}
+                            className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800 flex items-center justify-between text-xs"
+                          >
+                            <div>
+                              <span className="font-semibold text-slate-100">{l.nome}</span>
+                              {l.is_predefinido && (
+                                <span className="ml-2 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px]">
+                                  Padrão
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center space-x-1">
+                              <button
+                                onClick={() => {
+                                  setLocalEditingId(l.id);
+                                  setLocalNome(l.nome);
+                                  setLocalTipo(l.tipo);
+                                  setLocalPredef(l.is_predefinido);
+                                }}
+                                className="p-1 text-slate-400 hover:text-white"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                onClick={() => handleDeleteLocal(l.id, l.nome)}
+                                className="p-1 text-rose-400 hover:text-rose-300"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 4: ETIQUETAS QR / NFC */}
+          {tab === 'qrcodes' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between print:hidden">
+                <div>
+                  <h2 className="text-sm font-bold text-white uppercase">Etiquetas QR Code & Links NFC (A4)</h2>
+                  <p className="text-xs text-slate-400">Imprima para colar no painel das viaturas e no chaveiro.</p>
+                </div>
+                <button
+                  onClick={() => window.print()}
+                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center space-x-2"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>Imprimir Folha A4</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {viaturas.map((v) => {
+                  const fullUrl =
+                    typeof window !== 'undefined'
+                      ? `${window.location.origin}/chave/${v.qr_code_token}`
+                      : `/chave/${v.qr_code_token}`;
+                  const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(
+                    fullUrl
+                  )}`;
+
+                  return (
+                    <div
+                      key={v.id}
+                      className="p-5 rounded-2xl bg-white text-slate-900 border border-slate-300 flex flex-col items-center text-center space-y-3"
+                    >
+                      <span className="text-[10px] font-mono font-bold uppercase tracking-widest text-slate-500">
+                        ESQUADRA 991 &bull; FROTA
+                      </span>
+                      <span className="font-mono font-black text-2xl tracking-widest">{v.matricula}</span>
+                      <span className="text-xs text-slate-600">{v.modelo}</span>
+                      <img src={qrImgUrl} alt={`QR ${v.matricula}`} className="w-40 h-40 border p-1 rounded-lg" />
+                      <span className="text-[10px] font-mono text-slate-500 break-all">{v.qr_code_token}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyQrUrl(v.qr_code_token)}
+                        className="print:hidden w-full py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center space-x-1.5"
+                      >
+                        {copiedToken === v.qr_code_token ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>Link NFC Copiado!</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copiar URL para Tag NFC</span>
+                          </>
+                        )}
+                      </button>
                     </div>
                   );
                 })}
               </div>
-            )}
-          </div>
-        )}
-
-        {/* TAB 2: CALENDÁRIO MENSIAL DE RESERVAS */}
-        {reservasTab === 'CALENDARIO' && (
-          <div className="space-y-4">
-            {/* Calendar Controls */}
-            <div className="flex items-center justify-between bg-slate-900 p-3 rounded-xl border border-slate-800">
-              <button
-                onClick={handlePrevMonth}
-                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <h3 className="text-sm font-bold text-slate-100 uppercase tracking-wider font-mono">
-                {monthName}
-              </h3>
-              <button
-                onClick={handleNextMonth}
-                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
             </div>
+          )}
+        </>
+      )}
 
-            {/* Calendar Grid Header */}
-            <div className="grid grid-cols-7 gap-1 text-center font-mono text-[11px] font-bold text-slate-400">
-              <span>Dom</span>
-              <span>Seg</span>
-              <span>Ter</span>
-              <span>Qua</span>
-              <span>Qui</span>
-              <span>Sex</span>
-              <span>Sáb</span>
-            </div>
+      {/* MODAL CRIAR / EDITAR VIATURA */}
+      {vModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveViatura}
+            className="max-w-lg w-full p-6 rounded-2xl bg-slate-900 border border-slate-700 space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <h2 className="text-base font-bold text-white uppercase">
+              {editingV ? `Editar Viatura ${editingV.matricula}` : 'Nova Viatura'}
+            </h2>
 
-            {/* Calendar Days */}
-            <div className="grid grid-cols-7 gap-1 text-xs font-mono">
-              {/* Empty slots for month padding */}
-              {Array.from({ length: firstDayOfMonth }).map((_, idx) => (
-                <div key={`empty-${idx}`} className="h-20 bg-slate-950/40 rounded-lg opacity-30" />
-              ))}
-
-              {/* Month Days */}
-              {Array.from({ length: daysInMonth }).map((_, idx) => {
-                const dayNum = idx + 1;
-                const dateIso = `${year}-${String(month + 1).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
-                const isToday = dateIso === todayIso;
-
-                // Find requests on this day
-                const dayRequests = pedidos.filter((p) => {
-                  const s = p.data_inicio.split('T')[0];
-                  const e = p.data_fim.split('T')[0];
-                  return s <= dateIso && dateIso <= e;
-                });
-
-                return (
-                  <div
-                    key={dateIso}
-                    onClick={() => setSelectedDayFilter(dateIso)}
-                    className={`h-24 p-1.5 rounded-lg border transition-all cursor-pointer overflow-hidden flex flex-col justify-between ${
-                      selectedDayFilter === dateIso
-                        ? 'border-2 border-emerald-400 bg-slate-800/90 shadow-md'
-                        : isToday
-                        ? 'border-emerald-500/50 bg-slate-900'
-                        : 'border-slate-800 bg-slate-900/60 hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className={`text-xs font-bold ${isToday ? 'text-emerald-400' : 'text-slate-300'}`}>
-                        {dayNum}
-                      </span>
-                      {dayRequests.length > 0 && (
-                        <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-800">
-                          {dayRequests.length} res
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="space-y-0.5 overflow-hidden">
-                      {dayRequests.slice(0, 2).map((r) => (
-                        <div key={r.id} className="text-[9px] truncate px-1 rounded bg-slate-800 text-slate-200">
-                          {r.nome_utilizador.split(' ')[0]} ({r.destino})
-                        </div>
-                      ))}
-                      {dayRequests.length > 2 && (
-                        <span className="text-[9px] text-slate-500 block">+{dayRequests.length - 2} mais...</span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Selected Day Agenda Detail */}
-            {selectedDayFilter && (
-              <div className="p-4 rounded-xl glass-panel border border-slate-800 space-y-2 mt-4">
-                <h4 className="text-xs font-bold text-emerald-400 uppercase font-mono">
-                  Reservas Agendadas para o Dia {selectedDayFilter}
-                </h4>
-
-                {pedidos.filter((p) => p.data_inicio.split('T')[0] <= selectedDayFilter && selectedDayFilter <= p.data_fim.split('T')[0]).length === 0 ? (
-                  <p className="text-xs text-slate-500 font-mono py-2">Sem reservas agendadas para esta data.</p>
-                ) : (
-                  <div className="space-y-2">
-                    {pedidos
-                      .filter((p) => p.data_inicio.split('T')[0] <= selectedDayFilter && selectedDayFilter <= p.data_fim.split('T')[0])
-                      .map((r) => (
-                        <div key={r.id} className="p-3 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between text-xs font-mono">
-                          <div>
-                            <span className="font-bold text-white">{r.posto} {r.nome_utilizador}</span> [{r.nip}] ➔ Destino: <strong className="text-emerald-400">{r.destino}</strong>
-                          </div>
-                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-800">
-                            {r.estado_pedido}
-                          </span>
-                        </div>
-                      ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* TAB 3: RESERVAS PASSADAS */}
-        {reservasTab === 'PASSADAS' && (
-          <div className="space-y-3">
-            <h3 className="text-xs font-mono text-slate-400 uppercase">
-              Histórico de Reservas Concluídas / Passadas ({reservasPassadas.length})
-            </h3>
-
-            {reservasPassadas.length === 0 ? (
-              <p className="text-xs text-slate-500 font-mono py-6 text-center border border-dashed border-slate-800 rounded-xl">
-                Sem histórico de reservas passadas.
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {reservasPassadas.map((r) => (
-                  <div key={r.id} className="p-3 rounded-lg bg-slate-900 border border-slate-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs font-mono">
-                    <div>
-                      <span className="font-bold text-slate-200">{r.posto} {r.nome_utilizador}</span> [{r.nip}] ➔ {r.destino}
-                      <span className="text-slate-500 block text-[11px]">{new Date(r.data_inicio).toLocaleString()} ➔ {new Date(r.data_fim).toLocaleString()}</span>
-                    </div>
-                    <span
-                      className={`px-2.5 py-1 rounded text-[10px] font-bold ${
-                        r.estado_pedido === 'CONCLUIDO' || r.estado_pedido === 'APROVADO'
-                          ? 'bg-slate-800 text-slate-300'
-                          : 'bg-rose-950 text-rose-400 border border-rose-800'
-                      }`}
-                    >
-                      {r.estado_pedido}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* TAB 4: TODAS AS RESERVAS */}
-        {reservasTab === 'TODAS' && (
-          <div className="space-y-3">
-            <h3 className="text-xs font-mono text-slate-400 uppercase">
-              Listagem Completa de Todos os Pedidos ({pedidos.length})
-            </h3>
-
-            {pedidos.length === 0 ? (
-              <p className="text-xs text-slate-500 font-mono py-6 text-center border border-dashed border-slate-800 rounded-xl">
-                Sem registos de reservas.
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {pedidos.map((r) => (
-                  <div key={r.id} className="p-3 rounded-lg bg-slate-900 border border-slate-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs font-mono">
-                    <div>
-                      <span className="font-bold text-slate-200">{r.posto} {r.nome_utilizador}</span> [{r.nip}] ➔ {r.destino}
-                      <span className="text-slate-500 block text-[11px]">{new Date(r.data_inicio).toLocaleString()} ➔ {new Date(r.data_fim).toLocaleString()}</span>
-                    </div>
-                    <span
-                      className={`px-2.5 py-1 rounded text-[10px] font-bold ${
-                        r.estado_pedido === 'APROVADO'
-                          ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
-                          : r.estado_pedido === 'PENDENTE'
-                          ? 'bg-amber-950 text-amber-400 border border-amber-800'
-                          : 'bg-slate-800 text-slate-400'
-                      }`}
-                    >
-                      {r.estado_pedido}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* APPROVAL & VEHICLE ASSIGNMENT MODAL */}
-      {approvingPedido && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="max-w-md w-full glass-panel p-6 rounded-2xl border-2 border-emerald-500/60 space-y-4 shadow-2xl animate-in zoom-in-95">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center space-x-2 text-emerald-400 font-bold uppercase tracking-wider text-sm">
-                <Check className="w-5 h-5" />
-                <span>Aprovar Pedido & Atribuir Viatura</span>
-              </div>
-              <button onClick={() => setApprovingPedido(null)} className="text-slate-400 hover:text-white text-xs font-bold">
-                ✕
-              </button>
-            </div>
-
-            <div className="space-y-3 text-xs">
-              <div className="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
-                <span className="text-slate-400 font-mono block">REQUERENTE</span>
-                <span className="text-sm font-bold text-white block">{approvingPedido.posto} {approvingPedido.nome_utilizador} [{approvingPedido.nip}]</span>
-                <span className="text-slate-300 block">Destino: {approvingPedido.destino}</span>
-              </div>
-
-              {approvingPedido.necessita_reboque && (
-                <div className="p-3 rounded-xl bg-amber-950/90 border-2 border-amber-500/80 text-amber-200 text-xs space-y-2">
-                  <div className="flex items-center space-x-2 font-bold text-amber-300">
-                    <Truck className="w-4 h-4 text-amber-400" />
-                    <span>⚠️ REBOQUE SOLICITADO PARA ESTA RESERVA</span>
-                  </div>
-                  <p className="text-[11px] text-amber-200/90">
-                    Este pedido necessita de reboque. Clique abaixo para enviar o email pré-criado para a manutenção:
-                  </p>
-                  <a
-                    href={`mailto:manutencao.reboques.eq991@emfa.gov.pt?subject=${encodeURIComponent(
-                      `Esquadra 991 - ALERTA DE REBOQUE: Pedido Aprovado (${approvingPedido.destino})`
-                    )}&body=${encodeURIComponent(
-                      `À Equipa de Manutenção de Reboques,\n\nInformamos que o pedido de reserva do militar ${approvingPedido.posto} ${approvingPedido.nome_utilizador} [NIP ${approvingPedido.nip}] para o destino ${approvingPedido.destino} foi APROVADO com necessidade de GANCHO DE REBOQUE.\n\nViatura Atribuída: ${viaturas.find((v) => v.id === selectedViaturaIdForApproval)?.matricula || 'AM-96-11'}\nPeríodo: ${new Date(approvingPedido.data_inicio).toLocaleString()} até ${new Date(approvingPedido.data_fim).toLocaleString()}\n\nFavor preparar a viatura e o equipamento de reboque.\n\nCumprimentos,\nLogística Esquadra 991`
-                    )}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="w-full py-2 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center justify-center space-x-2 shadow-md transition-colors"
-                  >
-                    <Truck className="w-4 h-4" />
-                    <span>🚛 Abrir Cliente de Email (Manutenção de Reboques @emfa.gov.pt)</span>
-                  </a>
-                </div>
-              )}
-
+            <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-slate-400 mb-1 font-semibold">Selecionar Viatura a Atribuir ao Militar *</label>
-                <select
-                  value={selectedViaturaIdForApproval}
-                  onChange={(e) => setSelectedViaturaIdForApproval(e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 font-mono text-xs font-bold"
-                >
-                  {viaturas.map((v) => {
-                    const hasOverlap = pedidos.some(
-                      (p) =>
-                        p.id !== approvingPedido.id &&
-                        p.viatura_id === v.id &&
-                        p.estado_pedido === 'APROVADO' &&
-                        isReservationOverlapping(approvingPedido.data_inicio, approvingPedido.data_fim, p.data_inicio, p.data_fim)
-                    );
-
-                    const statusLabel = hasOverlap ? 'RESERVADA (Sobreposição)' : v.estado === 'EM_USO' ? 'EM_USO' : 'DISPONIVEL';
-
-                    return (
-                      <option key={v.id} value={v.id}>
-                        {v.matricula} - {v.modelo} ({v.km_atuais.toLocaleString()} KM) [{statusLabel}]
-                      </option>
-                    );
-                  })}
-                </select>
-                <p className="text-[10px] text-amber-400 mt-1 font-mono">
-                  * O estado da viatura passará para <strong>RESERVADA</strong> durante o período da reserva.
-                </p>
+                <label className="block text-xs text-slate-400 mb-1">Matrícula *</label>
+                <input
+                  type="text"
+                  required
+                  value={vForm.matricula}
+                  onChange={(e) => setVForm({ ...vForm, matricula: e.target.value.toUpperCase() })}
+                  placeholder="AM-96-11"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono text-sm"
+                />
               </div>
-
-              <div className="pt-2 space-y-2">
-                <a
-                  href={`mailto:${approvingPedido.email || 'militar@emfa.gov.pt'}?subject=${encodeURIComponent(
-                    `Esquadra 991 - Pedido de Viatura APROVADO [${approvingPedido.destino}]`
-                  )}&body=${encodeURIComponent(
-                    `Exmo. Militar ${approvingPedido.posto} ${approvingPedido.nome_utilizador},\n\nInformamos que o seu pedido de reserva de viatura com destino a ${approvingPedido.destino} foi APROVADO.\n\nViatura Atribuída: ${viaturas.find((v) => v.id === selectedViaturaIdForApproval)?.matricula || 'AM-96-11'}\nPeríodo: ${new Date(approvingPedido.data_inicio).toLocaleString()} até ${new Date(approvingPedido.data_fim).toLocaleString()}\n\nÀ chegada ao chaveiro, utilize a opção de desbloqueio de viatura.\n\nCumprimentos,\nLogística Esquadra 991`
-                  )}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="w-full py-2 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center justify-center space-x-2 shadow-md transition-colors"
-                >
-                  <Mail className="w-4 h-4" />
-                  <span>📧 Abrir Cliente de Email (Notificar Militar @emfa.gov.pt)</span>
-                </a>
-              </div>
-
-              <div className="pt-2 flex items-center justify-end space-x-2">
-                <button
-                  type="button"
-                  onClick={() => setApprovingPedido(null)}
-                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs"
-                >
-                  Cancelar
-                </button>
-                <button
-                  onClick={handleConfirmApproval}
-                  className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs uppercase shadow-lg shadow-emerald-950 flex items-center space-x-1.5"
-                >
-                  <Check className="w-4 h-4" />
-                  <span>Confirmar & Atribuir Viatura</span>
-                </button>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Token QR / NFC *</label>
+                <input
+                  type="text"
+                  required
+                  value={vForm.qr_code_token}
+                  onChange={(e) => setVForm({ ...vForm, qr_code_token: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono text-sm"
+                />
               </div>
             </div>
-          </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Modelo *</label>
+                <input
+                  type="text"
+                  required
+                  value={vForm.modelo}
+                  onChange={(e) => setVForm({ ...vForm, modelo: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Estado</label>
+                <select
+                  value={vForm.estado}
+                  onChange={(e) => setVForm({ ...vForm, estado: e.target.value as Viatura['estado'] })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm"
+                >
+                  <option value="DISPONIVEL">DISPONIVEL</option>
+                  <option value="EM_USO">EM_USO</option>
+                  <option value="MANUTENCAO">MANUTENCAO</option>
+                  <option value="EMPRESTADA_EXTERNO">EMPRESTADA_EXTERNO</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">KM Atuais</label>
+                <input
+                  type="number"
+                  value={vForm.km_atuais}
+                  onChange={(e) => setVForm({ ...vForm, km_atuais: Number(e.target.value) })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-emerald-400 font-mono text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Próx. Revisão (KM)</label>
+                <input
+                  type="number"
+                  value={vForm.km_proxima_revisao}
+                  onChange={(e) => setVForm({ ...vForm, km_proxima_revisao: Number(e.target.value) })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Data Revisão</label>
+                <input
+                  type="date"
+                  value={vForm.data_proxima_revisao}
+                  onChange={(e) => setVForm({ ...vForm, data_proxima_revisao: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Local Viatura</label>
+                <input
+                  type="text"
+                  value={vForm.localizacao_atual_viatura}
+                  onChange={(e) => setVForm({ ...vForm, localizacao_atual_viatura: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Local Chave</label>
+                <input
+                  type="text"
+                  value={vForm.localizacao_atual_chave}
+                  onChange={(e) => setVForm({ ...vForm, localizacao_atual_chave: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 items-center">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Lugares</label>
+                <input
+                  type="number"
+                  value={vForm.num_lugares}
+                  onChange={(e) => setVForm({ ...vForm, num_lugares: Number(e.target.value) })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-sm"
+                />
+              </div>
+              <label className="flex items-center space-x-2 text-xs text-slate-300 mt-4 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={vForm.tem_gancho_reboque}
+                  onChange={(e) => setVForm({ ...vForm, tem_gancho_reboque: e.target.checked })}
+                  className="accent-emerald-500"
+                />
+                <span>Tem Gancho de Reboque</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setVModalOpen(false)}
+                className="py-2.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-bold"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
+              >
+                Guardar Viatura
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL ABASTECIMENTO ADMIN */}
+      {refuelVtr && (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleAdminRefuel}
+            className="max-w-md w-full p-6 rounded-2xl bg-slate-900 border border-amber-500/50 space-y-4"
+          >
+            <h2 className="text-base font-bold text-amber-300 uppercase">
+              Abastecimento &mdash; {refuelVtr.matricula}
+            </h2>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setRefuelTipo('UNIDADE_MILITAR')}
+                className={`py-2 rounded-lg text-xs font-bold border ${
+                  refuelTipo === 'UNIDADE_MILITAR'
+                    ? 'bg-emerald-600 text-white border-emerald-400'
+                    : 'bg-slate-950 text-slate-400 border-slate-800'
+                }`}
+              >
+                Unidade Militar
+              </button>
+              <button
+                type="button"
+                onClick={() => setRefuelTipo('POSTO_COMERCIAL')}
+                className={`py-2 rounded-lg text-xs font-bold border ${
+                  refuelTipo === 'POSTO_COMERCIAL'
+                    ? 'bg-amber-600 text-white border-amber-400'
+                    : 'bg-slate-950 text-slate-400 border-slate-800'
+                }`}
+              >
+                Posto Comercial
+              </button>
+            </div>
+            {refuelTipo === 'UNIDADE_MILITAR' ? (
+              <select
+                value={refuelUnidade}
+                onChange={(e) => setRefuelUnidade(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+              >
+                {UNIDADES_FORCA_AEREA.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                value={refuelPosto}
+                onChange={(e) => setRefuelPosto(e.target.value)}
+                placeholder="Nome do Posto Comercial"
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs"
+              />
+            )}
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Litros</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  required
+                  value={refuelLitros}
+                  onChange={(e) => setRefuelLitros(Number(e.target.value))}
+                  className="w-full px-2 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">Valor (€)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={refuelValor}
+                  onChange={(e) => setRefuelValor(Number(e.target.value))}
+                  className="w-full px-2 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] text-slate-400 mb-1">KM</label>
+                <input
+                  type="number"
+                  value={refuelKm}
+                  onChange={(e) => setRefuelKm(Number(e.target.value))}
+                  className="w-full px-2 py-2 rounded bg-slate-950 border border-slate-700 text-emerald-400 text-xs font-mono"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setRefuelVtr(null)}
+                className="py-2 rounded-lg bg-slate-800 text-slate-300 text-xs font-bold"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold"
+              >
+                Registar
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
+  );
+}
+
+export default function AdminDashboardPage() {
+  return (
+    <Suspense fallback={<div className="py-12 text-center text-xs font-mono text-slate-400">A carregar...</div>}>
+      <AdminFrotaContent />
+    </Suspense>
   );
 }

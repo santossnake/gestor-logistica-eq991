@@ -4,8 +4,8 @@ import './globals.css';
 import { Navbar } from '@/components/Navbar';
 
 export const metadata: Metadata = {
-  title: 'Esquadra 991 - Gestão de Viaturas & Reboque',
-  description: 'Sistema de gestão, reserva, rastreio GPS e vistoria de viaturas da Esquadra 991 (Força Aérea Portuguesa)',
+  title: 'Esquadra 991 - Gestão de Frota & Viaturas',
+  description: 'Sistema de gestão de viaturas, chaves, marchas, reservas e logística da Esquadra 991 (Força Aérea Portuguesa)',
   manifest: '/manifest.json',
   appleWebApp: {
     capable: true,

@@ -1,1015 +1,877 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import { Building, Camera, CheckCircle2, Shield, Calendar, User, Phone, Mail, FileText, AlertCircle, ArrowRight, Edit2, Trash2, Printer, Download, X, Upload } from 'lucide-react';
-import { supabase, isSupabaseConfigured, Viatura, EmprestimoExterno, FotoEmprestimo } from '@/lib/supabase/client';
-import { MOCK_VIATURAS, MOCK_EMPRESTIMOS, MOCK_FOTOS_EMPRESTIMO } from '@/lib/mock-data';
-import { POSTOS_FORCA_AEREA, getStoredEmprestimos, saveStoredEmprestimos, saveFleetOverride, getStoredFotosEmprestimo, saveStoredFotosEmprestimo } from '@/lib/utils/cookies';
+import React, { useState, useEffect, useCallback, Suspense } from 'react';
+import { useSearchParams } from 'next/navigation';
+import {
+  Building,
+  CheckCircle2,
+  FileText,
+  Download,
+  Trash2,
+  Users,
+  ShieldCheck,
+  Edit2,
+  Camera,
+  AlertTriangle,
+  Plus
+} from 'lucide-react';
+import {
+  supabase,
+  Viatura,
+  EmprestimoExterno,
+  FotoEmprestimo,
+  UtilizadorLogistica,
+  AuditoriaLog
+} from '@/lib/supabase/client';
+import { POSTOS_FORCA_AEREA, getAdminSession } from '@/lib/utils/cookies';
+import { registarAuditoria } from '@/lib/fleetService';
 
 const ANGULOS_INSPECAO = [
-  { id: 'FRENTE', label: '1. Frente / Para-choques (Opcional)', req: false },
-  { id: 'TRASEIRA', label: '2. Traseira (Opcional)', req: false },
-  { id: 'ESQUERDA', label: '3. Lateral Esquerda (Opcional)', req: false },
-  { id: 'DIREITA', label: '4. Lateral Direita (Opcional)', req: false },
-  { id: 'INTERIOR', label: '5. Habitáculo / Estofos (Opcional)', req: false },
-  { id: 'PAINEL', label: '6. Painel / Odómetro (Opcional)', req: false },
-  { id: 'DANO', label: '7. Danos Pré-existentes (Opcional)', req: false },
+  { id: 'FRENTE', label: '1. Frente' },
+  { id: 'TRASEIRA', label: '2. Traseira' },
+  { id: 'ESQUERDA', label: '3. Lateral Esquerda' },
+  { id: 'DIREITA', label: '4. Lateral Direita' },
+  { id: 'INTERIOR', label: '5. Interior' },
+  { id: 'PAINEL', label: '6. Painel / Odómetro' },
+  { id: 'DANO', label: '7. Danos Pré-existentes' }
 ] as const;
 
-export default function EmprestimosPage() {
+type EmpTab = 'emprestimos' | 'equipa' | 'auditoria';
+
+function AdminEmprestimosContent() {
+  const searchParams = useSearchParams();
+  const initialTab = (searchParams?.get('tab') as EmpTab) || 'emprestimos';
+
+  const [tab, setTab] = useState<EmpTab>(
+    ['emprestimos', 'equipa', 'auditoria'].includes(initialTab) ? initialTab : 'emprestimos'
+  );
   const [viaturas, setViaturas] = useState<Viatura[]>([]);
   const [emprestimos, setEmprestimos] = useState<EmprestimoExterno[]>([]);
   const [fotos, setFotos] = useState<FotoEmprestimo[]>([]);
+  const [utilizadores, setUtilizadores] = useState<UtilizadorLogistica[]>([]);
+  const [auditoria, setAuditoria] = useState<AuditoriaLog[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
 
-  // PDF Auto Modal State
-  const [selectedEmprestimoForPdf, setSelectedEmprestimoForPdf] = useState<EmprestimoExterno | null>(null);
-
-  // Form states
-  const [selectedViaturaId, setSelectedViaturaId] = useState<string>('');
-  const [entidade, setEntidade] = useState<string>('');
-  const [entidadePosto, setEntidadePosto] = useState<string>('TEN');
-  const [nomeResp, setNomeResp] = useState<string>('');
-  const [contactoResp, setContactoResp] = useState<string>('');
-  const [emailResp, setEmailResp] = useState<string>('');
-  const [dataFimPrevista, setDataFimPrevista] = useState<string>('');
-  const [kmInicio, setKmInicio] = useState<number>(0);
-  const [obsInicial, setObsInicial] = useState<string>('');
-
-  // Uploaded inspection photo URLs per angle
+  // Form Cedência Externa
+  const [empForm, setEmpForm] = useState({
+    viatura_id: '',
+    entidade_externa: '',
+    posto_resp: 'TEN',
+    nome_responsavel: '',
+    contacto_responsavel: '',
+    email_responsavel: '',
+    data_fim_prevista: '',
+    km_inicio: 0,
+    observacoes_inicial: ''
+  });
   const [fotosUpload, setFotosUpload] = useState<Record<string, string>>({});
 
-  const [loading, setLoading] = useState<boolean>(true);
-  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
-  const [errorMsg, setErrorMsg] = useState<string>('');
-  const [successMsg, setSuccessMsg] = useState<string>('');
+  // Form Utilizador Logística
+  const [userEditingId, setUserEditingId] = useState<string | null>(null);
+  const [userForm, setUserForm] = useState({
+    nome: '',
+    posto: 'TEN',
+    especialidade: 'LOGISTICA',
+    email: '',
+    trigrama: '',
+    password: '',
+    is_ativo: true
+  });
 
-  useEffect(() => {
-    async function loadData() {
-      try {
-        const { data: vData } = await supabase.from('viaturas').select('*');
-        const { data: eData } = await supabase.from('emprestimos_externos').select('*').order('created_at', { ascending: false });
-        const { data: fData } = await supabase.from('fotos_emprestimo').select('*');
+  const adminTrigrama = getAdminSession().trigrama || 'ADMIN';
 
-        let rawFleet = vData && vData.length > 0 ? vData : MOCK_VIATURAS;
-        rawFleet = rawFleet.map((v) => {
-          let km = v.km_atuais;
-          if (v.matricula === 'AM-96-11' && km < 98620) km = 98620;
-          if (v.matricula === 'AM-96-12' && km < 105888) km = 105888;
-          if (v.matricula === 'AM-96-13' && km < 102614) km = 102614;
-          return { ...v, km_atuais: km };
-        });
-
-        // Synchronize remote database rows with local storage rows by ID across all devices
-        const remoteEmp = eData || [];
-        const localEmp = getStoredEmprestimos();
-        const empMap = new Map<string, EmprestimoExterno>();
-        remoteEmp.forEach((emp) => empMap.set(emp.id, emp));
-        localEmp.forEach((emp) => {
-          if (!empMap.has(emp.id)) {
-            empMap.set(emp.id, emp);
-          }
-        });
-        const mergedEmprestimos = Array.from(empMap.values());
-
-        const remoteFotos = fData || [];
-        const localFotos = getStoredFotosEmprestimo();
-        const fotoMap = new Map<string, FotoEmprestimo>();
-        remoteFotos.forEach((f) => fotoMap.set(f.id, f));
-        localFotos.forEach((f) => {
-          if (!fotoMap.has(f.id)) {
-            fotoMap.set(f.id, f);
-          }
-        });
-        const mergedFotos = Array.from(fotoMap.values());
-
-        setViaturas(rawFleet);
-        setEmprestimos(mergedEmprestimos);
-        setFotos(mergedFotos);
-
-        if (rawFleet.length > 0) {
-          setSelectedViaturaId(rawFleet[0].id);
-          setKmInicio(rawFleet[0].km_atuais);
-        }
-
-        const date = new Date(Date.now() + 7 * 86400000);
-        setDataFimPrevista(date.toISOString().slice(0, 16));
-      } catch (err) {
-        console.error(err);
-      } finally {
-        setLoading(false);
-      }
-    }
-    loadData();
-  }, []);
-
-  const handleViaturaChange = (vId: string) => {
-    setSelectedViaturaId(vId);
-    const v = viaturas.find((item) => item.id === vId);
-    if (v) setKmInicio(v.km_atuais);
+  const showToast = (type: 'ok' | 'err', msg: string) => {
+    setFeedback({ type, msg });
+    setTimeout(() => setFeedback(null), 4000);
   };
 
-  // EDIT MODAL STATE
-  const [editingEmprestimo, setEditingEmprestimo] = useState<EmprestimoExterno | null>(null);
-  const [editEntidade, setEditEntidade] = useState<string>('');
-  const [editNomeResp, setEditNomeResp] = useState<string>('');
-  const [editContactoResp, setEditContactoResp] = useState<string>('');
-  const [editEmailResp, setEditEmailResp] = useState<string>('');
-  const [editDataFimPrevista, setEditDataFimPrevista] = useState<string>('');
-  const [editKmInicio, setEditKmInicio] = useState<number>(0);
-  const [editObsInicial, setEditObsInicial] = useState<string>('');
-  const [editEstado, setEditEstado] = useState<'ATIVO' | 'CONCLUIDO' | 'DEVOLVIDO'>('ATIVO');
+  const loadData = useCallback(async () => {
+    try {
+      const [vRes, eRes, fRes, uRes, aRes] = await Promise.all([
+        supabase.from('viaturas').select('*').order('matricula', { ascending: true }),
+        supabase.from('emprestimos_externos').select('*').order('created_at', { ascending: false }),
+        supabase.from('fotos_emprestimo').select('*'),
+        supabase.from('utilizadores_logistica').select('*').order('trigrama', { ascending: true }),
+        supabase.from('auditoria_logistica').select('*').order('created_at', { ascending: false }).limit(150)
+      ]);
 
-  const handleSimularUploadFoto = (angulo: string, e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+      const vList = (vRes.data || []) as Viatura[];
+      setViaturas(vList);
+      setEmprestimos((eRes.data || []) as EmprestimoExterno[]);
+      setFotos((fRes.data || []) as FotoEmprestimo[]);
+      setUtilizadores((uRes.data || []) as UtilizadorLogistica[]);
+      if (!aRes.error) setAuditoria((aRes.data || []) as AuditoriaLog[]);
+
+      if (vList.length > 0 && !empForm.viatura_id) {
+        const avail = vList.find((v) => v.estado === 'DISPONIVEL') || vList[0];
+        setEmpForm((prev) => ({ ...prev, viatura_id: avail.id, km_inicio: avail.km_atuais }));
+      }
+    } catch (err: any) {
+      showToast('err', err?.message || 'Erro ao carregar dados.');
+    } finally {
+      setLoading(false);
+    }
+  }, [empForm.viatura_id]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  // Upload foto como dataURL redimensionada
+  const handlePhotoSelect = (angulo: string, file?: File | null) => {
     if (!file) return;
-
     const reader = new FileReader();
     reader.onload = () => {
-      const url = reader.result as string;
-      setFotosUpload((prev) => ({ ...prev, [angulo]: url }));
+      if (typeof reader.result === 'string') {
+        setFotosUpload((prev) => ({ ...prev, [angulo]: reader.result as string }));
+      }
     };
     reader.readAsDataURL(file);
   };
 
-  // PDF AUTO DE EMPRÉSTIMO GENERATOR (Abre Modal de Impressão/PDF)
-  const gerarPDFAutoEmprestimo = (emp: EmprestimoExterno) => {
-    setSelectedEmprestimoForPdf(emp);
-  };
-
-
-  const handleOpenEditModal = (emp: EmprestimoExterno) => {
-    setEditingEmprestimo(emp);
-    setEditEntidade(emp.entidade_externa);
-    setEditNomeResp(emp.nome_responsavel);
-    setEditContactoResp(emp.contacto_responsavel);
-    setEditEmailResp(emp.email_responsavel || '');
-    setEditDataFimPrevista(emp.data_fim_prevista ? new Date(emp.data_fim_prevista).toISOString().slice(0, 16) : '');
-    setEditKmInicio(emp.km_inicio || 0);
-    setEditObsInicial(emp.observacoes_inicial || '');
-    setEditEstado(emp.estado as any);
-  };
-
-  const handleSaveEditEmprestimo = async (e: React.FormEvent) => {
+  const handleCreateEmprestimo = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingEmprestimo) return;
-
-    try {
-      const updateData = {
-        entidade_externa: editEntidade,
-        nome_responsavel: editNomeResp,
-        contacto_responsavel: editContactoResp,
-        email_responsavel: editEmailResp,
-        data_fim_prevista: new Date(editDataFimPrevista).toISOString(),
-        km_inicio: editKmInicio,
-        observacoes_inicial: editObsInicial,
-        estado: editEstado
-      };
-
-      if (isSupabaseConfigured()) {
-        try {
-          await supabase.from('emprestimos_externos').update(updateData).eq('id', editingEmprestimo.id);
-        } catch (netErr) {
-          console.warn('Erro de rede ao atualizar no Supabase:', netErr);
-        }
-      }
-
-      const updatedList = emprestimos.map((item) => (item.id === editingEmprestimo.id ? { ...item, ...updateData } : item));
-      setEmprestimos(updatedList);
-      saveStoredEmprestimos(updatedList);
-
-      if (editEstado === 'DEVOLVIDO' || editEstado === 'CONCLUIDO') {
-        if (isSupabaseConfigured()) {
-          try {
-            await supabase.from('viaturas').update({ estado: 'DISPONIVEL' }).eq('id', editingEmprestimo.viatura_id);
-          } catch (netErr) {
-            console.warn('Erro de rede ao atualizar viatura no Supabase:', netErr);
-          }
-        }
-        saveFleetOverride(editingEmprestimo.viatura_id, { estado: 'DISPONIVEL' });
-        setViaturas((prev) => prev.map((v) => (v.id === editingEmprestimo.viatura_id ? { ...v, estado: 'DISPONIVEL' } : v)));
-      }
-
-      setEditingEmprestimo(null);
-      setSuccessMsg(`Empréstimo a ${editEntidade} atualizado com sucesso!`);
-    } catch (err: any) {
-      console.error(err);
-      setErrorMsg(err.message || 'Erro ao atualizar empréstimo.');
+    if (!empForm.viatura_id || !empForm.entidade_externa || !empForm.nome_responsavel || !empForm.data_fim_prevista) {
+      showToast('err', 'Preencha todos os campos obrigatórios da cedência.');
+      return;
     }
-  };
-
-  const handleDeleteEmprestimo = async (emp: EmprestimoExterno) => {
-    if (!confirm(`Tem a certeza que deseja apagar permanentemente o registo de empréstimo a "${emp.entidade_externa}"?`)) return;
 
     try {
-      if (isSupabaseConfigured()) {
-        try {
-          await supabase.from('emprestimos_externos').delete().eq('id', emp.id);
-        } catch (netErr) {
-          console.warn('Erro de rede ao apagar no Supabase:', netErr);
-        }
-      }
-
-      const updatedList = emprestimos.filter((item) => item.id !== emp.id);
-      setEmprestimos(updatedList);
-      saveStoredEmprestimos(updatedList);
-
-      if (emp.estado === 'ATIVO') {
-        if (isSupabaseConfigured()) {
-          try {
-            await supabase.from('viaturas').update({ estado: 'DISPONIVEL' }).eq('id', emp.viatura_id);
-          } catch (netErr) {
-            console.warn('Erro de rede ao libertar viatura no Supabase:', netErr);
+      const respCompleto = `${empForm.posto_resp} ${empForm.nome_responsavel.trim()}`;
+      const { data: created, error } = await supabase
+        .from('emprestimos_externos')
+        .insert([
+          {
+            viatura_id: empForm.viatura_id,
+            entidade_externa: empForm.entidade_externa.trim(),
+            nome_responsavel: respCompleto,
+            contacto_responsavel: empForm.contacto_responsavel.trim() || 'N/D',
+            email_responsavel: empForm.email_responsavel.trim() || 'logistica.eq991@emfa.gov.pt',
+            data_inicio: new Date().toISOString(),
+            data_fim_prevista: new Date(empForm.data_fim_prevista).toISOString(),
+            km_inicio: Number(empForm.km_inicio),
+            observacoes_inicial: empForm.observacoes_inicial.trim() || null,
+            estado: 'ATIVO',
+            criado_por_admin: adminTrigrama
           }
-        }
-        saveFleetOverride(emp.viatura_id, { estado: 'DISPONIVEL' });
-        setViaturas((prev) => prev.map((v) => (v.id === emp.viatura_id ? { ...v, estado: 'DISPONIVEL' } : v)));
+        ])
+        .select()
+        .single();
+
+      if (error) throw error;
+
+      // Guardar fotos associadas
+      const entries = Object.entries(fotosUpload);
+      if (created && entries.length > 0) {
+        const photoRows = entries.map(([angulo, url]) => ({
+          emprestimo_id: created.id,
+          tipo_fase: 'INICIO',
+          angulo_zona: angulo,
+          foto_url: url
+        }));
+        await supabase.from('fotos_emprestimo').insert(photoRows);
       }
 
-      setSuccessMsg(`Empréstimo a ${emp.entidade_externa} removido.`);
-    } catch (err: any) {
-      console.error(err);
-      setErrorMsg(err.message || 'Erro ao apagar empréstimo.');
-    }
-  };
+      // Atualizar estado da viatura
+      await supabase
+        .from('viaturas')
+        .update({
+          estado: 'EMPRESTADA_EXTERNO',
+          localizacao_atual_viatura: empForm.entidade_externa.trim(),
+          localizacao_atual_chave: respCompleto
+        })
+        .eq('id', empForm.viatura_id);
 
-  const handleFreeOrphanVehicle = async (viaturaId: string) => {
-    try {
-      if (isSupabaseConfigured()) {
-        await supabase.from('viaturas').update({ estado: 'DISPONIVEL' }).eq('id', viaturaId);
-      }
-      saveFleetOverride(viaturaId, { estado: 'DISPONIVEL' });
-      setViaturas((prev) => prev.map((v) => (v.id === viaturaId ? { ...v, estado: 'DISPONIVEL' } : v)));
-      setSuccessMsg('Viatura libertada com sucesso! Estado reposto para DISPONÍVEL.');
-    } catch (err) {
-      console.error(err);
-      setErrorMsg('Erro ao libertar viatura.');
-    }
-  };
+      const vtr = viaturas.find((v) => v.id === empForm.viatura_id);
+      await registarAuditoria(
+        adminTrigrama,
+        'EMPRESTIMOS',
+        'Nova Cedência Externa',
+        `Viatura ${vtr?.matricula || ''} cedida a ${empForm.entidade_externa} (${respCompleto}).`
+      );
 
-  const handleCriarEmprestimo = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg('');
-    setSuccessMsg('');
-    setIsSubmitting(true);
-
-    try {
-      // 1. Prepare DB payload without custom non-UUID string
-      const dbPayload = {
-        viatura_id: selectedViaturaId,
-        entidade_externa: entidade,
-        nome_responsavel: nomeResp,
-        contacto_responsavel: contactoResp,
-        email_responsavel: emailResp,
-        data_inicio: new Date().toISOString(),
-        data_fim_prevista: new Date(dataFimPrevista).toISOString(),
-        km_inicio: kmInicio,
-        observacoes_inicial: obsInicial,
-        estado: 'ATIVO',
-        criado_por_admin: 'Logística EQ991'
-      };
-
-      let finalEmpObj: any = { id: `emp-${Date.now()}`, ...dbPayload };
-
-      if (isSupabaseConfigured()) {
-        try {
-          const { data: empData, error: empErr } = await supabase.from('emprestimos_externos').insert([dbPayload]).select();
-          if (empErr) {
-            console.warn('Aviso ao registar empréstimo no Supabase:', empErr.message);
-          } else if (empData && empData.length > 0) {
-            finalEmpObj = empData[0];
-          }
-        } catch (netErr) {
-          console.warn('Erro de rede ao registar no Supabase:', netErr);
-        }
-      }
-
-      // 2. Save photos with valid loan ID
-      const newFotoRecords = Object.entries(fotosUpload).map(([angulo, url]) => ({
-        id: `foto-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        emprestimo_id: finalEmpObj.id,
-        tipo_fase: 'INICIO' as const,
-        angulo_zona: angulo as any,
-        foto_url: url,
-        created_at: new Date().toISOString()
+      setEmpForm((prev) => ({
+        ...prev,
+        entidade_externa: '',
+        nome_responsavel: '',
+        contacto_responsavel: '',
+        email_responsavel: '',
+        data_fim_prevista: '',
+        observacoes_inicial: ''
       }));
-
-      if (newFotoRecords.length > 0) {
-        if (isSupabaseConfigured()) {
-          try {
-            await supabase.from('fotos_emprestimo').insert(
-              newFotoRecords.map(({ id, created_at, ...rest }) => rest)
-            );
-          } catch (netErr) {
-            console.warn('Erro ao guardar fotos no Supabase:', netErr);
-          }
-        }
-
-        const allFotos = [...newFotoRecords, ...fotos];
-        setFotos(allFotos);
-        saveStoredFotosEmprestimo(allFotos);
-        finalEmpObj._fotosPreview = newFotoRecords;
-      }
-
-      // 3. Update local storage mirror
-      const updatedList = [finalEmpObj, ...emprestimos.filter((item) => item.id !== finalEmpObj.id)];
-      setEmprestimos(updatedList);
-      saveStoredEmprestimos(updatedList);
-
-      // 4. Update vehicle state to EMPRESTADA_EXTERNO
-      if (isSupabaseConfigured()) {
-        try {
-          await supabase.from('viaturas').update({ estado: 'EMPRESTADA_EXTERNO' }).eq('id', selectedViaturaId);
-        } catch (netErr) {
-          console.warn('Erro ao atualizar estado da viatura no Supabase:', netErr);
-        }
-      }
-      saveFleetOverride(selectedViaturaId, { estado: 'EMPRESTADA_EXTERNO' });
-      setViaturas((prev) => prev.map((v) => (v.id === selectedViaturaId ? { ...v, estado: 'EMPRESTADA_EXTERNO' } : v)));
-
-      setSuccessMsg(`Cedência a ${entidade} registada com sucesso! Auto de Empréstimo gerado.`);
       setFotosUpload({});
-      setEntidade('');
-      setNomeResp('');
-      setContactoResp('');
-      setEmailResp('');
-
-      // Auto-open PDF Auto
-      gerarPDFAutoEmprestimo(finalEmpObj);
+      showToast('ok', 'Cedência externa registada com sucesso!');
+      loadData();
     } catch (err: any) {
-      setErrorMsg(err.message || 'Erro ao guardar cedência externa.');
-    } finally {
-      setIsSubmitting(false);
+      showToast('err', err.message || 'Erro ao criar cedência.');
+    }
+  };
+
+  const handleDevolverEmprestimo = async (emp: EmprestimoExterno) => {
+    const kmStr = prompt('Indique os KM finais na devolução:', String(emp.km_inicio));
+    if (kmStr === null) return;
+    const kmFim = Number(kmStr) || emp.km_inicio;
+
+    try {
+      const { error } = await supabase
+        .from('emprestimos_externos')
+        .update({
+          estado: 'CONCLUIDO',
+          data_devolucao_real: new Date().toISOString(),
+          km_fim: kmFim
+        })
+        .eq('id', emp.id);
+      if (error) throw error;
+
+      await supabase
+        .from('viaturas')
+        .update({
+          estado: 'DISPONIVEL',
+          km_atuais: kmFim,
+          localizacao_atual_viatura: 'Telheiro 991',
+          localizacao_atual_chave: 'Chaveiro 991'
+        })
+        .eq('id', emp.viatura_id);
+
+      const vtr = viaturas.find((v) => v.id === emp.viatura_id);
+      await registarAuditoria(
+        adminTrigrama,
+        'EMPRESTIMOS',
+        'Devolução de Cedência',
+        `Viatura ${vtr?.matricula || ''} devolvida por ${emp.entidade_externa} com ${kmFim} km.`
+      );
+      showToast('ok', 'Devolução registada e viatura marcada como DISPONÍVEL.');
+      loadData();
+    } catch (err: any) {
+      showToast('err', err.message);
+    }
+  };
+
+  const handleGeneratePdf = async (emp: EmprestimoExterno) => {
+    const { jsPDF } = await import('jspdf');
+    const vtr = viaturas.find((v) => v.id === emp.viatura_id);
+    const empFotos = fotos.filter((f) => f.emprestimo_id === emp.id);
+
+    const doc = new jsPDF();
+    doc.setFontSize(14);
+    doc.setFont('helvetica', 'bold');
+    doc.text('FORCA AEREA PORTUGUESA - ESQUADRA 991', 15, 20);
+    doc.setFontSize(11);
+    doc.text('AUTO DE CEDENCIA TEMPORARIA DE VIATURA', 15, 28);
+
+    doc.setDrawColor(150);
+    doc.line(15, 32, 195, 32);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10);
+    let y = 42;
+    const lines = [
+      `Viatura: ${vtr?.matricula || emp.viatura_id} (${vtr?.modelo || 'Nissan Navara 4x4'})`,
+      `Entidade Recetora: ${emp.entidade_externa}`,
+      `Responsavel: ${emp.nome_responsavel}`,
+      `Contacto: ${emp.contacto_responsavel} | Email: ${emp.email_responsavel}`,
+      `Data Inicio: ${new Date(emp.data_inicio).toLocaleString('pt-PT')}`,
+      `Data Fim Prevista: ${new Date(emp.data_fim_prevista).toLocaleString('pt-PT')}`,
+      `Data Devolucao Real: ${emp.data_devolucao_real ? new Date(emp.data_devolucao_real).toLocaleString('pt-PT') : 'Em curso'}`,
+      `KM Inicio: ${emp.km_inicio.toLocaleString()} km | KM Fim: ${emp.km_fim ? emp.km_fim.toLocaleString() + ' km' : '—'}`,
+      `Observacoes: ${emp.observacoes_inicial || 'Sem observacoes.'}`,
+      `Emitido por (Logistica EQ991): ${emp.criado_por_admin || adminTrigrama}`
+    ];
+
+    lines.forEach((line) => {
+      doc.text(line, 15, y);
+      y += 7;
+    });
+
+    y += 10;
+    doc.text('Termo de Responsabilidade:', 15, y);
+    y += 6;
+    doc.setFontSize(9);
+    doc.text(
+      'A entidade recetora declara receber a viatura nas condicoes verificadas, comprometendo-se a zelar pela sua boa utilizacao, conservacao e devolucao no prazo acordado.',
+      15,
+      y,
+      { maxWidth: 180 }
+    );
+
+    y += 22;
+    doc.line(15, y, 85, y);
+    doc.line(120, y, 190, y);
+    doc.text('Pela Logistica EQ991', 30, y + 5);
+    doc.text('Pela Entidade Recetora', 135, y + 5);
+
+    // Anexar fotos se existirem
+    if (empFotos.length > 0) {
+      doc.addPage();
+      doc.setFontSize(12);
+      doc.setFont('helvetica', 'bold');
+      doc.text(`ANEXO FOTOGRAFICO DE VISTORIA (${vtr?.matricula || ''})`, 15, 20);
+      let fy = 30;
+      for (const f of empFotos) {
+        if (fy > 220) {
+          doc.addPage();
+          fy = 20;
+        }
+        doc.setFontSize(9);
+        doc.text(`${f.tipo_fase} - ${f.angulo_zona}`, 15, fy);
+        try {
+          doc.addImage(f.foto_url, 'JPEG', 15, fy + 3, 85, 55);
+        } catch {
+          // Ignora formato de imagem não suportado
+        }
+        fy += 66;
+      }
+    }
+
+    doc.save(`auto_cedencia_${vtr?.matricula || 'viatura'}_${emp.id.slice(0, 6)}.pdf`);
+  };
+
+  // CRUD Utilizadores Logística
+  const handleSaveUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const tri = userForm.trigrama.trim().toUpperCase();
+    if (!userForm.nome.trim() || !userForm.email.trim() || tri.length < 2) {
+      showToast('err', 'Preencha Nome, Email e Trigrama.');
+      return;
+    }
+
+    try {
+      const payload: Record<string, any> = {
+        nome: userForm.nome.trim(),
+        posto: userForm.posto,
+        especialidade: userForm.especialidade.trim() || 'LOGISTICA',
+        email: userForm.email.trim(),
+        trigrama: tri,
+        is_ativo: userForm.is_ativo
+      };
+      if (userForm.password.trim()) {
+        payload.password = userForm.password.trim();
+      } else if (!userEditingId) {
+        payload.password = '123456';
+      }
+
+      if (userEditingId) {
+        const { error } = await supabase.from('utilizadores_logistica').update(payload).eq('id', userEditingId);
+        if (error) throw error;
+        await registarAuditoria(adminTrigrama, 'UTILIZADORES', 'Edição de Utilizador', `Atualizado [${tri}] ${payload.nome}.`);
+        showToast('ok', `Utilizador [${tri}] atualizado.`);
+      } else {
+        const { error } = await supabase.from('utilizadores_logistica').insert([payload]);
+        if (error) throw error;
+        await registarAuditoria(adminTrigrama, 'UTILIZADORES', 'Novo Utilizador', `Criado [${tri}] ${payload.nome}.`);
+        showToast('ok', `Utilizador [${tri}] adicionado à Logística.`);
+      }
+
+      setUserEditingId(null);
+      setUserForm({
+        nome: '',
+        posto: 'TEN',
+        especialidade: 'LOGISTICA',
+        email: '',
+        trigrama: '',
+        password: '',
+        is_ativo: true
+      });
+      loadData();
+    } catch (err: any) {
+      showToast('err', err.message || 'Erro ao gravar utilizador.');
+    }
+  };
+
+  const handleDeleteUser = async (u: UtilizadorLogistica) => {
+    if (!confirm(`Remover o utilizador [${u.trigrama}] ${u.nome}?`)) return;
+    try {
+      const { error } = await supabase.from('utilizadores_logistica').delete().eq('id', u.id);
+      if (error) throw error;
+      await registarAuditoria(adminTrigrama, 'UTILIZADORES', 'Eliminação de Utilizador', `Removido [${u.trigrama}] ${u.nome}.`);
+      showToast('ok', `Utilizador [${u.trigrama}] removido.`);
+      loadData();
+    } catch (err: any) {
+      showToast('err', err.message);
     }
   };
 
   return (
-    <div className="space-y-8">
-      {/* Header */}
-      <div className="border-b border-slate-800 pb-4">
-        <div className="flex items-center space-x-3">
-          <div className="w-10 h-10 rounded-lg bg-purple-500/20 border border-purple-500/30 flex items-center justify-center text-purple-400">
-            <Building className="w-5 h-5" />
-          </div>
-          <div>
-            <h1 className="text-xl font-bold text-slate-100 uppercase tracking-wider">
-              Empréstimos a Entidades Externas
-            </h1>
-            <p className="text-xs text-slate-400">
-              Cedências temporárias (BA1, AFA, GNR, PSP) com Auto de Vistoria Fotográfico Obrigatório.
-            </p>
-          </div>
-        </div>
+    <div className="space-y-6">
+      <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-4">
+        {(
+          [
+            { id: 'emprestimos', label: `Cedências Externas (${emprestimos.length})`, icon: Building },
+            { id: 'equipa', label: `Equipa Logística (${utilizadores.length})`, icon: Users },
+            { id: 'auditoria', label: `Auditoria (${auditoria.length})`, icon: ShieldCheck }
+          ] as const
+        ).map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.id}
+              onClick={() => setTab(item.id)}
+              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center space-x-1.5 border transition-colors ${
+                tab === item.id
+                  ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300'
+                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
       </div>
 
-      {errorMsg && (
-        <div className="p-3 rounded-lg bg-rose-950/80 border border-rose-500/40 text-rose-300 text-xs flex items-center space-x-2">
-          <AlertCircle className="w-4 h-4 flex-shrink-0" />
-          <span>{errorMsg}</span>
+      {feedback && (
+        <div
+          className={`p-3.5 rounded-xl text-xs font-semibold border ${
+            feedback.type === 'ok'
+              ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-200'
+              : 'bg-rose-950/70 border-rose-500/50 text-rose-200'
+          }`}
+        >
+          {feedback.msg}
         </div>
       )}
 
-      {successMsg && (
-        <div className="p-3 rounded-lg bg-emerald-950/80 border border-emerald-500/40 text-emerald-300 text-xs flex items-center space-x-2">
-          <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
-          <span>{successMsg}</span>
-        </div>
-      )}
-
-      {/* ORPHAN VEHICLES BANNER (Self-healing for loans created on other devices before UUID fix) */}
-      {viaturas.filter((v) => v.estado === 'EMPRESTADA_EXTERNO' && !emprestimos.some((e) => e.viatura_id === v.id && (e.estado === 'ATIVO' || (e as any).estado === 'ATIVO'))).map((v) => (
-        <div key={v.id} className="p-3.5 rounded-xl bg-amber-950/90 border border-amber-500/60 text-amber-200 text-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-lg font-mono">
-          <div className="flex items-center space-x-2">
-            <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0" />
-            <span>
-              A viatura <strong>{v.matricula} ({v.modelo})</strong> está assinalada como &quot;Emprestada&quot;, mas o auto de cedência anterior não ficou registado no servidor.
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => handleFreeOrphanVehicle(v.id)}
-            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs uppercase flex-shrink-0 transition-colors shadow"
-          >
-            Libertar Viatura (Disponível)
-          </button>
-        </div>
-      ))}
-
-      {/* Form: Nova Cedência Externa com Vistoria */}
-      <form onSubmit={handleCriarEmprestimo} className="space-y-6">
-        <div className="p-5 rounded-2xl glass-panel space-y-4 border border-slate-800">
-          <h2 className="text-xs font-bold text-purple-400 uppercase tracking-wider flex items-center space-x-2">
-            <Building className="w-4 h-4" />
-            <span>1. Dados da Entidade e Responsável Externo</span>
-          </h2>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Selecionar Viatura *</label>
-              <select
-                value={selectedViaturaId}
-                onChange={(e) => handleViaturaChange(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-sm font-mono"
+      {loading ? (
+        <div className="py-12 text-center text-xs font-mono text-slate-400">A carregar...</div>
+      ) : (
+        <>
+          {/* TAB 1: CEDÊNCIAS EXTERNAS */}
+          {tab === 'emprestimos' && (
+            <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+              <form
+                onSubmit={handleCreateEmprestimo}
+                className="lg:col-span-2 p-5 rounded-2xl glass-panel border border-slate-800 space-y-3 h-fit"
               >
-                {viaturas.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.matricula} - {v.modelo} ({v.km_atuais.toLocaleString()} km)
-                  </option>
-                ))}
-              </select>
-            </div>
+                <h2 className="text-sm font-bold text-white uppercase flex items-center space-x-1.5">
+                  <Plus className="w-4 h-4 text-emerald-400" />
+                  <span>Nova Cedência Externa</span>
+                </h2>
 
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Entidade Externa *</label>
-              <input
-                type="text"
-                required
-                value={entidade}
-                onChange={(e) => setEntidade(e.target.value)}
-                placeholder="Ex: Base Aérea Nº 1 / GNR Sintra / AFA"
-                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-sm"
-              />
-            </div>
-
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Posto / Graduação do Responsável *</label>
-                <select
-                  value={entidadePosto || 'TEN'}
-                  onChange={(e) => setEntidadePosto(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 font-mono text-xs"
-                >
-                  {POSTOS_FORCA_AEREA.map((p) => (
-                    <option key={p} value={p}>
-                      {p}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Nome do Responsável *</label>
-              <input
-                type="text"
-                required
-                value={nomeResp}
-                onChange={(e) => setNomeResp(e.target.value)}
-                placeholder="Ex: Capitão Ferreira"
-                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-sm"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Contacto Telefónico *</label>
-              <input
-                type="text"
-                required
-                value={contactoResp}
-                onChange={(e) => setContactoResp(e.target.value)}
-                placeholder="Ex: 912 345 678"
-                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-sm font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Email do Responsável *</label>
-              <input
-                type="email"
-                required
-                value={emailResp}
-                onChange={(e) => setEmailResp(e.target.value)}
-                placeholder="Ex: ferreira@emfa.gov.pt"
-                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-sm font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Data/Hora Prevista de Devolução *</label>
-              <input
-                type="datetime-local"
-                required
-                value={dataFimPrevista}
-                onChange={(e) => setDataFimPrevista(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-sm font-mono"
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Section 2: Photographic Inspection Grid (Optional) */}
-        <div className="p-5 rounded-2xl glass-panel space-y-4 border border-slate-800">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-bold text-cyan-400 uppercase tracking-wider flex items-center space-x-2">
-              <Camera className="w-4 h-4" />
-              <span>2. Auto de Vistoria Fotográfico (Opcional - Câmara & Galeria)</span>
-            </h2>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-            {ANGULOS_INSPECAO.map((ang: any) => (
-              <div key={ang.id} className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-mono text-slate-300 font-bold block">{ang.label}</span>
-                  {fotosUpload[ang.id] && (
-                    <span className="text-[10px] bg-emerald-950 text-emerald-300 px-1.5 py-0.5 rounded border border-emerald-800 font-mono">✓ Carregada</span>
-                  )}
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Viatura *</label>
+                  <select
+                    value={empForm.viatura_id}
+                    onChange={(e) => {
+                      const v = viaturas.find((x) => x.id === e.target.value);
+                      setEmpForm({ ...empForm, viatura_id: e.target.value, km_inicio: v?.km_atuais || 0 });
+                    }}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                  >
+                    {viaturas.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.matricula} &mdash; {v.modelo} ({v.estado})
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
-                {fotosUpload[ang.id] ? (
-                  <div className="relative group">
-                    <img src={fotosUpload[ang.id]} alt={ang.label} className="w-full h-24 object-cover rounded-lg border border-slate-700" />
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Entidade / Unidade Externa *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Ex: BA1 Sintra / GNR / AFA"
+                    value={empForm.entidade_externa}
+                    onChange={(e) => setEmpForm({ ...empForm, entidade_externa: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                  />
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <select
+                    value={empForm.posto_resp}
+                    onChange={(e) => setEmpForm({ ...empForm, posto_resp: e.target.value })}
+                    className="px-2 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                  >
+                    {POSTOS_FORCA_AEREA.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Nome Responsável *"
+                    value={empForm.nome_responsavel}
+                    onChange={(e) => setEmpForm({ ...empForm, nome_responsavel: e.target.value })}
+                    className="col-span-2 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    placeholder="Contacto Tel."
+                    value={empForm.contacto_responsavel}
+                    onChange={(e) => setEmpForm({ ...empForm, contacto_responsavel: e.target.value })}
+                    className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                  />
+                  <input
+                    type="email"
+                    placeholder="Email"
+                    value={empForm.email_responsavel}
+                    onChange={(e) => setEmpForm({ ...empForm, email_responsavel: e.target.value })}
+                    className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[10px] text-slate-400 mb-1">Devolução Prevista *</label>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={empForm.data_fim_prevista}
+                      onChange={(e) => setEmpForm({ ...empForm, data_fim_prevista: e.target.value })}
+                      className="w-full px-2 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-slate-400 mb-1">KM Iniciais</label>
+                    <input
+                      type="number"
+                      value={empForm.km_inicio}
+                      onChange={(e) => setEmpForm({ ...empForm, km_inicio: Number(e.target.value) })}
+                      className="w-full px-2 py-2 rounded-lg bg-slate-900 border border-slate-700 text-emerald-400 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <textarea
+                  rows={2}
+                  placeholder="Observações iniciais..."
+                  value={empForm.observacoes_inicial}
+                  onChange={(e) => setEmpForm({ ...empForm, observacoes_inicial: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                />
+
+                {/* Fotos de Vistoria (Opcional) */}
+                <div className="space-y-2 pt-2 border-t border-slate-800">
+                  <p className="text-[11px] font-bold text-slate-300 flex items-center space-x-1">
+                    <Camera className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Fotos de Vistoria (Opcional)</span>
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {ANGULOS_INSPECAO.map((ang) => (
+                      <label
+                        key={ang.id}
+                        className={`p-2 rounded-lg border text-[10px] cursor-pointer text-center ${
+                          fotosUpload[ang.id]
+                            ? 'bg-emerald-950/60 border-emerald-500/60 text-emerald-300 font-bold'
+                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-600'
+                        }`}
+                      >
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => handlePhotoSelect(ang.id, e.target.files?.[0])}
+                        />
+                        <span>{fotosUpload[ang.id] ? `✓ ${ang.label}` : ang.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold uppercase"
+                >
+                  Registar Cedência Externa
+                </button>
+              </form>
+
+              <div className="lg:col-span-3 space-y-3">
+                <h2 className="text-sm font-bold text-slate-200 uppercase">Registos de Cedências</h2>
+                {emprestimos.length === 0 ? (
+                  <div className="p-8 rounded-2xl glass-panel border border-slate-800 text-center text-xs text-slate-500 font-mono">
+                    Sem cedências externas registadas.
+                  </div>
+                ) : (
+                  emprestimos.map((emp) => {
+                    const vtr = viaturas.find((v) => v.id === emp.viatura_id);
+                    const isAtivo = emp.estado === 'ATIVO' && !emp.data_devolucao_real;
+                    const isOverdue = isAtivo && new Date() > new Date(emp.data_fim_prevista);
+
+                    return (
+                      <div
+                        key={emp.id}
+                        className={`p-4 rounded-2xl border space-y-3 ${
+                          isOverdue
+                            ? 'bg-rose-950/40 border-rose-500/80'
+                            : 'glass-panel border-slate-800'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center space-x-2">
+                            <span className="font-mono font-black text-base text-white">
+                              {vtr?.matricula || 'Viatura'}
+                            </span>
+                            <span className="text-xs text-slate-300 font-semibold">{emp.entidade_externa}</span>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold ${
+                              isOverdue
+                                ? 'bg-rose-600 text-white animate-pulse'
+                                : isAtivo
+                                ? 'bg-amber-950 text-amber-300 border border-amber-700'
+                                : 'bg-emerald-950 text-emerald-300 border border-emerald-700'
+                            }`}
+                          >
+                            {isOverdue ? 'EM ATRASO' : emp.estado}
+                          </span>
+                        </div>
+
+                        <div className="text-xs text-slate-300 space-y-1">
+                          <p>
+                            <strong>Responsável:</strong> {emp.nome_responsavel} ({emp.contacto_responsavel})
+                          </p>
+                          <p className="font-mono text-[11px] text-slate-400">
+                            Saída: {new Date(emp.data_inicio).toLocaleString('pt-PT')} &bull; Previsto:{' '}
+                            {new Date(emp.data_fim_prevista).toLocaleString('pt-PT')}
+                          </p>
+                          <p className="font-mono text-[11px] text-emerald-400">
+                            KM: {emp.km_inicio.toLocaleString()} {emp.km_fim ? `→ ${emp.km_fim.toLocaleString()}` : ''}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-800">
+                          <button
+                            onClick={() => handleGeneratePdf(emp)}
+                            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-bold flex items-center space-x-1.5"
+                          >
+                            <Download className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>Auto PDF</span>
+                          </button>
+
+                          {isAtivo && (
+                            <button
+                              onClick={() => handleDevolverEmprestimo(emp)}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center space-x-1.5"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Registar Devolução</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: EQUIPA LOGÍSTICA (UTILIZADORES) */}
+          {tab === 'equipa' && (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <form
+                onSubmit={handleSaveUser}
+                className="p-5 rounded-2xl glass-panel border border-slate-800 space-y-3 h-fit"
+              >
+                <h2 className="text-sm font-bold text-white uppercase">
+                  {userEditingId ? 'Editar Utilizador' : 'Novo Utilizador Logística'}
+                </h2>
+                <input
+                  type="text"
+                  required
+                  placeholder="Nome Completo *"
+                  value={userForm.nome}
+                  onChange={(e) => setUserForm({ ...userForm, nome: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={userForm.posto}
+                    onChange={(e) => setUserForm({ ...userForm, posto: e.target.value })}
+                    className="px-2 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                  >
+                    {POSTOS_FORCA_AEREA.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    placeholder="Especialidade"
+                    value={userForm.especialidade}
+                    onChange={(e) => setUserForm({ ...userForm, especialidade: e.target.value })}
+                    className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                  />
+                </div>
+                <input
+                  type="email"
+                  required
+                  placeholder="Email Institucional *"
+                  value={userForm.email}
+                  onChange={(e) => setUserForm({ ...userForm, email: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    required
+                    maxLength={5}
+                    placeholder="Trigrama (Ex: OLV) *"
+                    value={userForm.trigrama}
+                    onChange={(e) => setUserForm({ ...userForm, trigrama: e.target.value.toUpperCase() })}
+                    className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-emerald-300 font-mono font-bold text-xs uppercase"
+                  />
+                  <input
+                    type="password"
+                    placeholder={userEditingId ? 'Nova password (opcional)' : 'Password *'}
+                    value={userForm.password}
+                    onChange={(e) => setUserForm({ ...userForm, password: e.target.value })}
+                    className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                  />
+                </div>
+                <label className="flex items-center space-x-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={userForm.is_ativo}
+                    onChange={(e) => setUserForm({ ...userForm, is_ativo: e.target.checked })}
+                    className="accent-emerald-500"
+                  />
+                  <span>Conta ativa</span>
+                </label>
+                <div className="flex gap-2">
+                  <button
+                    type="submit"
+                    className="flex-1 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold uppercase"
+                  >
+                    {userEditingId ? 'Atualizar' : 'Criar Utilizador'}
+                  </button>
+                  {userEditingId && (
                     <button
                       type="button"
                       onClick={() => {
-                        const next = { ...fotosUpload };
-                        delete next[ang.id];
-                        setFotosUpload(next);
+                        setUserEditingId(null);
+                        setUserForm({
+                          nome: '',
+                          posto: 'TEN',
+                          especialidade: 'LOGISTICA',
+                          email: '',
+                          trigrama: '',
+                          password: '',
+                          is_ativo: true
+                        });
                       }}
-                      className="absolute top-1 right-1 p-1 bg-rose-950/90 text-rose-300 border border-rose-800 rounded text-[10px] font-bold"
+                      className="px-3 py-2.5 rounded-lg bg-slate-800 text-slate-300 text-xs font-bold"
                     >
-                      Remover
+                      Cancelar
                     </button>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <label className="cursor-pointer py-2.5 px-2 bg-purple-950/60 hover:bg-purple-900/80 text-purple-300 border border-purple-800/80 rounded-lg text-center font-mono font-bold text-[11px] flex flex-col items-center justify-center space-y-1 transition-all">
-                      <Camera className="w-4 h-4 text-purple-400" />
-                      <span>📷 Câmara</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        onChange={(e) => handleSimularUploadFoto(ang.id, e)}
-                        className="hidden"
-                      />
-                    </label>
+                  )}
+                </div>
+              </form>
 
-                    <label className="cursor-pointer py-2.5 px-2 bg-slate-950/80 hover:bg-slate-900 text-slate-300 border border-slate-800 rounded-lg text-center font-mono font-bold text-[11px] flex flex-col items-center justify-center space-y-1 transition-all">
-                      <Upload className="w-4 h-4 text-slate-400" />
-                      <span>📁 Ficheiro</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        onChange={(e) => handleSimularUploadFoto(ang.id, e)}
-                        className="hidden"
-                      />
-                    </label>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <button
-          type="submit"
-          disabled={isSubmitting}
-          className="w-full py-4 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-black text-sm uppercase tracking-wider shadow-xl shadow-purple-950 flex items-center justify-center space-x-2 transition-all"
-        >
-          <Building className="w-5 h-5" />
-          <span>{isSubmitting ? 'A emitir auto de cedência...' : 'Emitir Auto de Cedência Externa'}</span>
-        </button>
-      </form>
-
-      {/* List of Active External Loans */}
-      <div className="p-5 rounded-2xl glass-panel space-y-4 border border-slate-800">
-        <h2 className="text-sm font-bold text-slate-200 uppercase tracking-wider flex items-center space-x-2">
-          <Building className="w-4 h-4 text-purple-400" />
-          <span>Registo de Empréstimos Ativos</span>
-        </h2>
-
-        {emprestimos.length === 0 ? (
-          <p className="text-xs text-slate-500 font-mono text-center py-4">Sem empréstimos externos ativos.</p>
-        ) : (
-          <div className="space-y-3">
-            {emprestimos.map((emp) => {
-              const empFotos = fotos.filter((f) => f.emprestimo_id === emp.id);
-
-              return (
-                <div key={emp.id} className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-3">
-                  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 border-b border-slate-800 pb-2">
+              <div className="lg:col-span-2 space-y-2.5">
+                {utilizadores.map((u) => (
+                  <div
+                    key={u.id}
+                    className="p-4 rounded-xl glass-panel border border-slate-800 flex items-center justify-between gap-3 text-xs"
+                  >
                     <div>
-                      <span className="text-xs font-bold text-purple-400 font-mono">{emp.entidade_externa}</span>
-                      <h3 className="text-sm font-semibold text-slate-100">{emp.nome_responsavel} ({emp.contacto_responsavel})</h3>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        onClick={() => gerarPDFAutoEmprestimo(emp)}
-                        className="px-2.5 py-1 rounded text-xs font-mono font-bold bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 border border-emerald-800 flex items-center space-x-1 transition-colors"
-                        title="Visualizar e Descarregar Auto de Empréstimo em PDF"
-                      >
-                        <FileText className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>📄 Auto PDF</span>
-                      </button>
-
-                      {emp.email_responsavel && (
-                        <a
-                          href={`mailto:${emp.email_responsavel}?subject=${encodeURIComponent(
-                            `Esquadra 991 - Notificação de Cedência Externa (${emp.entidade_externa})`
-                          )}&body=${encodeURIComponent(
-                            `Exmo(a). Sr(a). ${emp.nome_responsavel} [${emp.entidade_externa}],\n\nInformamos que o processo de cedência externa de viatura encontra-se ativo com data prevista de devolução: ${new Date(emp.data_fim_prevista).toLocaleString()}.\n\nContacto Registado: ${emp.contacto_responsavel}\n\nCumprimentos,\nLogística Esquadra 991`
-                          )}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="px-2.5 py-1 rounded text-xs font-mono font-bold bg-blue-950 text-blue-300 border border-blue-800 flex items-center space-x-1"
-                        >
-                          <span>Email ✉️</span>
-                        </a>
+                      <div className="flex items-center space-x-2">
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono font-bold">
+                          {u.trigrama}
+                        </span>
+                        <span className="font-bold text-white">
+                          {u.posto} {u.nome}
+                        </span>
+                        {u.is_ativo === false && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-950 text-rose-300 text-[10px]">Inativo</span>
+                        )}
+                      </div>
+                      <p className="text-slate-400 mt-0.5">
+                        {u.especialidade} &bull; {u.email}
+                      </p>
+                      {u.ultimo_acesso && (
+                        <p className="text-[10px] font-mono text-slate-500">
+                          Último acesso: {new Date(u.ultimo_acesso).toLocaleString('pt-PT')}
+                        </p>
                       )}
-
+                    </div>
+                    <div className="flex items-center space-x-1.5">
                       <button
-                        onClick={() => handleOpenEditModal(emp)}
-                        className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700"
-                        title="Editar Empréstimo"
+                        onClick={() => {
+                          setUserEditingId(u.id);
+                          setUserForm({
+                            nome: u.nome,
+                            posto: u.posto || 'TEN',
+                            especialidade: u.especialidade || 'LOGISTICA',
+                            email: u.email,
+                            trigrama: u.trigrama,
+                            password: '',
+                            is_ativo: u.is_ativo !== false
+                          });
+                        }}
+                        className="p-1.5 rounded bg-slate-800 text-slate-200 hover:bg-slate-700"
                       >
                         <Edit2 className="w-3.5 h-3.5" />
                       </button>
-
                       <button
-                        onClick={() => handleDeleteEmprestimo(emp)}
-                        className="p-1.5 rounded bg-rose-950/60 hover:bg-rose-900 text-rose-300 border border-rose-800"
-                        title="Apagar Empréstimo"
+                        onClick={() => handleDeleteUser(u)}
+                        className="p-1.5 rounded bg-rose-950 text-rose-300 hover:bg-rose-900"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
-
-                      {emp.estado === 'ATIVO' && new Date() > new Date(emp.data_fim_prevista) ? (
-                        <span className="px-2.5 py-1 rounded text-xs font-mono font-bold bg-rose-950 text-rose-300 border border-rose-800 animate-pulse">
-                          🚨 EM ATRASO
-                        </span>
-                      ) : (
-                        <span className="px-2.5 py-1 rounded text-xs font-mono font-bold bg-purple-950 text-purple-300 border border-purple-800">
-                          {emp.estado}
-                        </span>
-                      )}
                     </div>
                   </div>
+                ))}
+              </div>
+            </div>
+          )}
 
-                  {/* Photo comparison preview */}
-                  {empFotos.length > 0 && (
-                    <div className="flex items-center space-x-2 overflow-x-auto pb-1">
-                      {empFotos.map((f) => (
-                        <img key={f.id} src={f.foto_url} alt={f.angulo_zona} className="w-16 h-12 object-cover rounded border border-slate-700 flex-shrink-0" />
-                      ))}
-                    </div>
+          {/* TAB 3: AUDITORIA */}
+          {tab === 'auditoria' && (
+            <div className="overflow-x-auto rounded-2xl glass-panel border border-slate-800">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-900/90 text-slate-400 font-mono uppercase">
+                  <tr>
+                    <th className="px-4 py-3">Data / Hora</th>
+                    <th className="px-4 py-3">Trigrama</th>
+                    <th className="px-4 py-3">Categoria</th>
+                    <th className="px-4 py-3">Ação</th>
+                    <th className="px-4 py-3">Detalhes</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800">
+                  {auditoria.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-6 text-center text-slate-500 font-mono">
+                        Sem registos de auditoria (corra o script migration_v2.sql no Supabase para ativar).
+                      </td>
+                    </tr>
+                  ) : (
+                    auditoria.map((l) => (
+                      <tr key={l.id} className="hover:bg-slate-900/40">
+                        <td className="px-4 py-2.5 font-mono text-slate-400">
+                          {new Date(l.created_at).toLocaleString('pt-PT')}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono font-bold text-emerald-300">{l.trigrama}</td>
+                        <td className="px-4 py-2.5 font-mono text-slate-300">{l.categoria}</td>
+                        <td className="px-4 py-2.5 font-semibold text-white">{l.acao}</td>
+                        <td className="px-4 py-2.5 text-slate-300">{l.detalhes}</td>
+                      </tr>
+                    ))
                   )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* EDIT EMPRESTIMO MODAL */}
-      {editingEmprestimo && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-xl overflow-hidden shadow-2xl space-y-4 p-5 animate-in fade-in">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center space-x-3">
-                <div className="w-10 h-10 rounded-xl bg-purple-500/20 border border-purple-500/40 flex items-center justify-center text-purple-400">
-                  <Edit2 className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="font-mono font-black text-lg text-white">
-                    Editar Empréstimo a {editingEmprestimo.entidade_externa}
-                  </h3>
-                  <p className="text-xs text-slate-400 font-mono">
-                    ID: {editingEmprestimo.id}
-                  </p>
-                </div>
-              </div>
-
-              <button
-                onClick={() => setEditingEmprestimo(null)}
-                className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition-colors"
-              >
-                <X className="w-5 h-5" />
-              </button>
+                </tbody>
+              </table>
             </div>
-
-            <form onSubmit={handleSaveEditEmprestimo} className="space-y-4 text-xs font-mono">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-400 mb-1">Entidade Externa *</label>
-                  <input
-                    type="text"
-                    required
-                    value={editEntidade}
-                    onChange={(e) => setEditEntidade(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-slate-400 mb-1">Nome do Responsável *</label>
-                  <input
-                    type="text"
-                    required
-                    value={editNomeResp}
-                    onChange={(e) => setEditNomeResp(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-slate-400 mb-1">Contacto Telefónico *</label>
-                  <input
-                    type="text"
-                    required
-                    value={editContactoResp}
-                    onChange={(e) => setEditContactoResp(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-slate-400 mb-1">Email do Responsável *</label>
-                  <input
-                    type="email"
-                    required
-                    value={editEmailResp}
-                    onChange={(e) => setEditEmailResp(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-slate-400 mb-1">Data Prevista Devolução *</label>
-                  <input
-                    type="datetime-local"
-                    required
-                    value={editDataFimPrevista}
-                    onChange={(e) => setEditDataFimPrevista(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-slate-400 mb-1">Estado do Empréstimo *</label>
-                  <select
-                    value={editEstado}
-                    onChange={(e) => setEditEstado(e.target.value as any)}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-100 font-bold"
-                  >
-                    <option value="ATIVO">ATIVO (Em Cedência)</option>
-                    <option value="DEVOLVIDO">DEVOLVIDO (Concluído)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-slate-400 mb-1">Observações *</label>
-                <textarea
-                  rows={3}
-                  value={editObsInicial}
-                  onChange={(e) => setEditObsInicial(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-slate-100"
-                />
-              </div>
-
-              <div className="pt-2 flex items-center justify-end space-x-2">
-                <button
-                  type="button"
-                  onClick={() => setEditingEmprestimo(null)}
-                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs uppercase"
-                >
-                  Guardar Alterações
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+          )}
+        </>
       )}
-
-      {/* READ-ONLY PRINTABLE PDF AUTO MODAL */}
-      {selectedEmprestimoForPdf && (() => {
-        const v = viaturas.find((item) => item.id === selectedEmprestimoForPdf.viatura_id);
-        const dataEmissao = new Date(selectedEmprestimoForPdf.data_inicio || Date.now()).toLocaleString('pt-PT');
-        const dataFim = new Date(selectedEmprestimoForPdf.data_fim_prevista).toLocaleString('pt-PT');
-
-        const handleDownloadHtmlFile = () => {
-          const content = document.getElementById('auto-pdf-document-container')?.innerHTML || '';
-          const fullHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Auto de Cedencia EQ991</title><style>body{font-family:monospace;padding:30px;color:#000;}</style></head><body>${content}</body></html>`;
-          const blob = new Blob([fullHtml], { type: 'text/html;charset=utf-8' });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `Auto_Cedencia_${selectedEmprestimoForPdf.entidade_externa.replace(/\s+/g, '_')}.html`;
-          a.click();
-          URL.revokeObjectURL(url);
-        };
-
-        return (
-          <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
-            <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-3xl overflow-hidden shadow-2xl space-y-4 p-4 sm:p-6 text-slate-100 font-mono my-auto max-h-[92vh] flex flex-col">
-              
-              {/* Modal Header & Action Buttons */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3 flex-shrink-0">
-                <div className="flex items-center space-x-2">
-                  <FileText className="w-5 h-5 text-emerald-400" />
-                  <h3 className="font-bold text-sm sm:text-base text-white uppercase tracking-wider">
-                    Auto de Cedência & Empréstimo Externa (FAP / EQ991)
-                  </h3>
-                </div>
-
-                <div className="flex items-center space-x-2">
-                  <button
-                    type="button"
-                    onClick={() => window.print()}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center space-x-1 shadow-lg"
-                  >
-                    <Printer className="w-4 h-4" />
-                    <span>Imprimir / PDF</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleDownloadHtmlFile}
-                    className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center space-x-1 shadow-lg"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>Descarregar Auto</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setSelectedEmprestimoForPdf(null)}
-                    className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition-colors"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Document Body (Printable Container) */}
-              <div id="auto-pdf-document-container" className="bg-slate-950 p-5 rounded-xl border border-slate-800 space-y-5 text-xs overflow-y-auto flex-1">
-                
-                {/* Air Force Document Header */}
-                <div className="text-center border-b border-slate-700 pb-4 space-y-1">
-                  <h2 className="text-base font-black text-white uppercase tracking-widest">
-                    FORÇA AÉREA PORTUGUESA — ESQUADRA 991
-                  </h2>
-                  <p className="text-xs text-emerald-400 font-bold uppercase tracking-wider">
-                    AUTO DE CEDÊNCIA E EMPRÉSTIMO EXTERNO DE VIATURA
-                  </p>
-                  <span className="inline-block bg-slate-800 text-slate-300 px-3 py-0.5 rounded text-[10px] font-bold border border-slate-700">
-                    DOCUMENTO OFICIAL DE TRANSPORTE TERRESTRE DA ESQUADRA 991
-                  </span>
-                </div>
-
-                {/* Section 1: Auto & Vehicle Info */}
-                <div className="bg-slate-900/90 p-3.5 rounded-lg border border-slate-800 space-y-2">
-                  <span className="text-[10px] text-slate-400 font-bold uppercase block border-b border-slate-800 pb-1">
-                    1. Identificação do Auto & Veículo Cedido
-                  </span>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    <div>
-                      <span className="text-slate-500 text-[10px] block">Nº DO AUTO</span>
-                      <strong className="text-emerald-400 text-xs">AUTO-EMP-991-{selectedEmprestimoForPdf.id.slice(-6).toUpperCase()}</strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 text-[10px] block">EMISSÃO</span>
-                      <span className="text-slate-200">{dataEmissao}</span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 text-[10px] block">VIATURA</span>
-                      <span className="text-slate-100 font-bold">{v ? v.matricula : 'AM-96-12'} ({v ? v.modelo : 'Nissan Navara'})</span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 text-[10px] block">ODÓMETRO INICIAL</span>
-                      <span className="text-amber-400 font-bold">{selectedEmprestimoForPdf.km_inicio ? selectedEmprestimoForPdf.km_inicio.toLocaleString() : 'N/D'} KM</span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Section 2: External Entity & Driver Info */}
-                <div className="bg-slate-900/90 p-3.5 rounded-lg border border-slate-800 space-y-2">
-                  <span className="text-[10px] text-slate-400 font-bold uppercase block border-b border-slate-800 pb-1">
-                    2. Entidade Recetora & Responsável Externo
-                  </span>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                    <div>
-                      <span className="text-slate-500 text-[10px] block">ENTIDADE EXTERNA</span>
-                      <strong className="text-purple-300 text-xs">{selectedEmprestimoForPdf.entidade_externa}</strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 text-[10px] block">RESPONSÁVEL</span>
-                      <span className="text-slate-100 font-bold">{selectedEmprestimoForPdf.nome_responsavel}</span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 text-[10px] block">CONTACTO TELEFÓNICO</span>
-                      <span className="text-slate-300 font-mono">{selectedEmprestimoForPdf.contacto_responsavel}</span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 text-[10px] block">EMAIL INSTITUCIONAL</span>
-                      <span className="text-slate-300">{selectedEmprestimoForPdf.email_responsavel || 'N/D'}</span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 text-[10px] block">DATA PREVISTA DEVOLUÇÃO</span>
-                      <span className="text-amber-300 font-bold">{dataFim}</span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 text-[10px] block">ESTADO DA CEDÊNCIA</span>
-                      <span className="text-purple-400 font-bold">{selectedEmprestimoForPdf.estado}</span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Section 3: Initial State & Notes */}
-                <div className="bg-slate-900/90 p-3.5 rounded-lg border border-slate-800 space-y-1">
-                  <span className="text-[10px] text-slate-400 font-bold uppercase block border-b border-slate-800 pb-1">
-                    3. Observações & Estado de Conservação Inicial
-                  </span>
-                  <p className="text-slate-300 text-[11px] leading-relaxed pt-1">
-                    {selectedEmprestimoForPdf.observacoes_inicial || 'Viatura cedida em estado operacional regular, sem danos impeditivos registados.'}
-                  </p>
-                </div>
-
-                {/* Section 4: Operational Rules */}
-                <div className="bg-slate-900/90 p-3.5 rounded-lg border border-slate-800 space-y-1">
-                  <span className="text-[10px] text-slate-400 font-bold uppercase block border-b border-slate-800 pb-1">
-                    4. Termos de Responsabilidade Operacional
-                  </span>
-                  <ol className="list-decimal list-inside text-[11px] text-slate-400 space-y-1 pt-1">
-                    <li>A entidade recetora responsabiliza-se pela condução segura, abastecimento de combustível e conservação do veículo.</li>
-                    <li>Qualquer acidente, dano ou anomalia mecânica deve ser reportado imediatamente à Logística da Esquadra 991.</li>
-                    <li>A viatura deve ser restituída na data fixada com o mesmo nível de combustível e higienização.</li>
-                  </ol>
-                </div>
-
-                {/* Section 5: Photographic Inspection Grid in Auto PDF */}
-                {(() => {
-                  const stateFotos = fotos.filter((f) => f.emprestimo_id === selectedEmprestimoForPdf.id);
-                  const previewFotos = (selectedEmprestimoForPdf as any)._fotosPreview || [];
-                  const uploadEntries = Object.entries(fotosUpload).map(([ang, url]) => ({
-                    id: `temp-${ang}`,
-                    emprestimo_id: selectedEmprestimoForPdf.id,
-                    tipo_fase: 'INICIO',
-                    angulo_zona: ang,
-                    foto_url: url
-                  }));
-
-                  const combinedList = [...stateFotos, ...previewFotos, ...uploadEntries];
-                  const uniqueMap = new Map();
-                  combinedList.forEach((item) => {
-                    const key = item.angulo_zona || item.id;
-                    if (!uniqueMap.has(key)) {
-                      uniqueMap.set(key, item);
-                    }
-                  });
-
-                  const finalPdfFotos = Array.from(uniqueMap.values());
-                  const hasFotos = finalPdfFotos.length > 0;
-
-                  return (
-                    <div className="bg-slate-900/90 p-3.5 rounded-lg border border-slate-800 space-y-2">
-                      <span className="text-[10px] text-slate-400 font-bold uppercase block border-b border-slate-800 pb-1 flex items-center justify-between">
-                        <span>5. Registo de Vistoria Fotográfica da Viatura</span>
-                        <span className="text-[9px] text-purple-300 font-mono">
-                          {hasFotos ? `✓ ${finalPdfFotos.length} Fotografia(s) Anexadas` : 'Sem Fotografias'}
-                        </span>
-                      </span>
-
-                      {!hasFotos ? (
-                        <p className="text-[11px] text-slate-500 italic py-1">Sem fotografias anexadas ao auto de cedência.</p>
-                      ) : (
-                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-1">
-                          {finalPdfFotos.map((f: any) => (
-                            <div key={f.id || f.angulo_zona} className="p-1.5 bg-slate-950 rounded-lg border border-slate-800 text-center space-y-1">
-                              <img src={f.foto_url} alt={f.angulo_zona} className="w-full h-24 object-cover rounded-md border border-slate-700" />
-                              <span className="text-[9px] text-slate-300 font-mono block uppercase font-bold">{f.angulo_zona}</span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
-
-                {/* Signatures Footer */}
-                <div className="grid grid-cols-2 gap-6 pt-6 border-t border-slate-800 text-center text-[10px]">
-                  <div className="space-y-6">
-                    <div className="border-t border-slate-600 pt-1">
-                      <strong className="text-slate-200 block text-[11px]">Pelo Cedente (Logística Esquadra 991)</strong>
-                      <span className="text-slate-500">Assinatura e Carimbo Oficial</span>
-                    </div>
-                  </div>
-                  <div className="space-y-6">
-                    <div className="border-t border-slate-600 pt-1">
-                      <strong className="text-slate-200 block text-[11px]">Pelo Recetor ({selectedEmprestimoForPdf.nome_responsavel})</strong>
-                      <span className="text-slate-500">Assinatura do Responsável Externo</span>
-                    </div>
-                  </div>
-                </div>
-
-              </div>
-            </div>
-          </div>
-        );
-      })()}
     </div>
+  );
+}
+
+export default function EmprestimosPage() {
+  return (
+    <Suspense fallback={<div className="py-12 text-center text-xs font-mono text-slate-400">A carregar...</div>}>
+      <AdminEmprestimosContent />
+    </Suspense>
   );
 }
