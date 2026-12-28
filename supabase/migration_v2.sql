@@ -114,7 +114,8 @@ CREATE OR REPLACE FUNCTION public.rpc_iniciar_marcha(
 )
 RETURNS public.registos_marcha
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
+SET search_path = ''
 AS $$
 DECLARE
     v_now TIMESTAMPTZ := now();
@@ -175,7 +176,8 @@ CREATE OR REPLACE FUNCTION public.rpc_alternar_condutor(
 )
 RETURNS public.registos_marcha
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
+SET search_path = ''
 AS $$
 DECLARE
     v_now TIMESTAMPTZ := now();
@@ -247,7 +249,8 @@ CREATE OR REPLACE FUNCTION public.rpc_finalizar_marcha(
 )
 RETURNS BOOLEAN
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
+SET search_path = ''
 AS $$
 DECLARE
     v_now TIMESTAMPTZ := now();
@@ -291,7 +294,8 @@ CREATE OR REPLACE FUNCTION public.rpc_libertar_viatura(
 )
 RETURNS BOOLEAN
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
+SET search_path = ''
 AS $$
 DECLARE
     v_now TIMESTAMPTZ := now();
