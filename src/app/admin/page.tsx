@@ -33,6 +33,7 @@ import {
   libertarViaturaAdmin,
   registarAbastecimento,
   registarAuditoria,
+  getFuelVisualStyle,
   EnrichedViatura,
   FleetSnapshot
 } from '@/lib/fleetService';
@@ -83,8 +84,9 @@ function AdminFrotaContent() {
   const [localTipo, setLocalTipo] = useState<'VIATURA' | 'CHAVE'>('VIATURA');
   const [localPredef, setLocalPredef] = useState<boolean>(false);
 
-  // QR Copy state
+  // QR Copy & Print mode state
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
+  const [qrPrintMode, setQrPrintMode] = useState<'TODAS' | 'VIATURAS' | 'INICIAL'>('TODAS');
 
   const showToast = (type: 'ok' | 'err', msg: string) => {
     setFeedback({ type, msg });
@@ -340,7 +342,7 @@ function AdminFrotaContent() {
   };
 
   const handleCopyQrUrl = (token: string) => {
-    const url = `${window.location.origin}/chave/${token}`;
+    const url = token === '__HOME__' ? `${window.location.origin}/recomendada` : `${window.location.origin}/chave/${token}`;
     navigator.clipboard.writeText(url);
     setCopiedToken(token);
     setTimeout(() => setCopiedToken(null), 2000);
@@ -540,6 +542,16 @@ function AdminFrotaContent() {
                         <span className="text-slate-500">Estacionamento:</span>
                         <span>{v.localizacao_atual_viatura}</span>
                       </div>
+                      <div className="flex justify-between items-center">
+                        <span className="text-slate-500">Combustível (últ.):</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                            getFuelVisualStyle(v.ultimoNivelCombustivel).badgeClasses
+                          }`}
+                        >
+                          {getFuelVisualStyle(v.ultimoNivelCombustivel).label}
+                        </span>
+                      </div>
                       {v.estadoEfetivo === 'EM_USO' && v.durationInUseLabel && (
                         <div className="flex justify-between">
                           <span className="text-slate-500">Tempo em uso:</span>
@@ -623,6 +635,7 @@ function AdminFrotaContent() {
                     <tr>
                       <th className="px-4 py-3">Matrícula / Modelo</th>
                       <th className="px-4 py-3">Estado</th>
+                      <th className="px-4 py-3">Combustível</th>
                       <th className="px-4 py-3">KM / Revisão</th>
                       <th className="px-4 py-3">Local / Chave</th>
                       <th className="px-4 py-3 text-right">Ações</th>
@@ -650,6 +663,15 @@ function AdminFrotaContent() {
                             }`}
                           >
                             {v.isOver12hWarning ? `+12H (${v.durationInUseLabel})` : v.estadoEfetivo}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 font-mono">
+                          <span
+                            className={`px-2 py-0.5 rounded border text-[10px] font-bold ${
+                              getFuelVisualStyle(v.ultimoNivelCombustivel).badgeClasses
+                            }`}
+                          >
+                            {getFuelVisualStyle(v.ultimoNivelCombustivel).label}
                           </span>
                         </td>
                         <td className="px-4 py-3 font-mono">
@@ -817,64 +839,160 @@ function AdminFrotaContent() {
 
           {/* TAB 4: ETIQUETAS QR / NFC */}
           {tab === 'qrcodes' && (
-            <div className="space-y-4">
-              <div className="flex items-center justify-between print:hidden">
+            <div className="space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
                 <div>
-                  <h2 className="text-sm font-bold text-white uppercase">Etiquetas QR Code & Links NFC (A4)</h2>
-                  <p className="text-xs text-slate-400">Imprima para colar no painel das viaturas e no chaveiro.</p>
+                  <h2 className="text-sm font-bold text-white uppercase">Etiquetas QR Code & Página Inicial (A4)</h2>
+                  <p className="text-xs text-slate-400">
+                    Imprima as etiquetas individuais das viaturas e uma folha A4 dedicada com o QR Code para a página inicial (Viatura Recomendada).
+                  </p>
                 </div>
-                <button
-                  onClick={() => window.print()}
-                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center space-x-2"
-                >
-                  <Printer className="w-4 h-4" />
-                  <span>Imprimir Folha A4</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex rounded-lg bg-slate-900 border border-slate-800 p-0.5 text-[11px] font-bold">
+                    {(
+                      [
+                        { id: 'TODAS', label: 'Todas as Páginas' },
+                        { id: 'VIATURAS', label: 'Só Viaturas' },
+                        { id: 'INICIAL', label: 'Só Página Inicial' }
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setQrPrintMode(m.id)}
+                        className={`px-2.5 py-1.5 rounded-md transition-colors ${
+                          qrPrintMode === m.id ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    onClick={() => window.print()}
+                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center space-x-2"
+                  >
+                    <Printer className="w-4 h-4" />
+                    <span>Imprimir Folha A4</span>
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {viaturas.map((v) => {
-                  const fullUrl =
-                    typeof window !== 'undefined'
-                      ? `${window.location.origin}/chave/${v.qr_code_token}`
-                      : `/chave/${v.qr_code_token}`;
-                  const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(
-                    fullUrl
-                  )}`;
+              {/* Página 1: Etiquetas Individuais das Viaturas */}
+              {qrPrintMode !== 'INICIAL' && (
+                <div className="space-y-3">
+                  <h3 className="text-xs font-mono font-bold text-slate-400 uppercase print:hidden">
+                    Etiquetas das Viaturas ({viaturas.length})
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {viaturas.map((v) => {
+                      const fullUrl =
+                        typeof window !== 'undefined'
+                          ? `${window.location.origin}/chave/${v.qr_code_token}`
+                          : `/chave/${v.qr_code_token}`;
+                      const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${encodeURIComponent(
+                        fullUrl
+                      )}`;
 
-                  return (
-                    <div
-                      key={v.id}
-                      className="p-5 rounded-2xl bg-white text-slate-900 border border-slate-300 flex flex-col items-center text-center space-y-3"
-                    >
-                      <span className="text-[10px] font-mono font-bold uppercase tracking-widest text-slate-500">
-                        ESQUADRA 991 &bull; FROTA
-                      </span>
-                      <span className="font-mono font-black text-2xl tracking-widest">{v.matricula}</span>
-                      <span className="text-xs text-slate-600">{v.modelo}</span>
-                      <img src={qrImgUrl} alt={`QR ${v.matricula}`} className="w-40 h-40 border p-1 rounded-lg" />
-                      <span className="text-[10px] font-mono text-slate-500 break-all">{v.qr_code_token}</span>
+                      return (
+                        <div
+                          key={v.id}
+                          className="p-5 rounded-2xl bg-white text-slate-900 border border-slate-300 flex flex-col items-center text-center space-y-3 break-inside-avoid"
+                        >
+                          <span className="text-[10px] font-mono font-bold uppercase tracking-widest text-slate-500">
+                            ESQUADRA 991 &bull; FROTA
+                          </span>
+                          <span className="font-mono font-black text-2xl tracking-widest">{v.matricula}</span>
+                          <span className="text-xs text-slate-600">{v.modelo}</span>
+                          <img src={qrImgUrl} alt={`QR ${v.matricula}`} className="w-40 h-40 border p-1 rounded-lg" />
+                          <span className="text-[10px] font-mono text-slate-500 break-all">{v.qr_code_token}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyQrUrl(v.qr_code_token)}
+                            className="print:hidden w-full py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center space-x-1.5"
+                          >
+                            {copiedToken === v.qr_code_token ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                <span>Link NFC Copiado!</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>Copiar URL para Tag NFC</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Página Dedicada: Cartaz A4 com QR Code para a Página Inicial (Viatura Recomendada & Frota) */}
+              {qrPrintMode !== 'VIATURAS' && (() => {
+                const homeUrl =
+                  typeof window !== 'undefined' ? `${window.location.origin}/recomendada` : '/recomendada';
+                const homeQrImg = `https://api.qrserver.com/v1/create-qr-code/?size=320x320&data=${encodeURIComponent(
+                  homeUrl
+                )}`;
+
+                return (
+                  <div className={`space-y-3 ${qrPrintMode === 'TODAS' ? 'print:break-before-page' : ''}`}>
+                    <h3 className="text-xs font-mono font-bold text-emerald-400 uppercase print:hidden">
+                      Folha A4 Dedicada &mdash; Página Inicial (Viatura Recomendada & Estado da Frota)
+                    </h3>
+
+                    <div className="max-w-xl mx-auto p-10 rounded-3xl bg-white text-slate-900 border-2 border-slate-300 shadow-xl flex flex-col items-center text-center space-y-5">
+                      <div className="space-y-1">
+                        <span className="inline-block px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-mono font-bold uppercase tracking-widest">
+                          Força Aérea Portuguesa &bull; Esquadra 991
+                        </span>
+                        <h3 className="text-2xl sm:text-3xl font-black tracking-tight text-slate-900 uppercase pt-2">
+                          Viatura Recomendada & Frota
+                        </h3>
+                        <p className="text-sm text-slate-600 max-w-md mx-auto">
+                          Aponte a câmara do telemóvel para este QR Code para abrir a página inicial, ver a viatura recomendada e consultar todas as viaturas em tempo real.
+                        </p>
+                      </div>
+
+                      <div className="p-4 rounded-2xl border-2 border-slate-200 bg-white">
+                        <img
+                          src={homeQrImg}
+                          alt="QR Code Página Inicial - Viatura Recomendada"
+                          className="w-64 h-64"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <p className="text-xs font-mono font-bold text-slate-700 break-all">{homeUrl}</p>
+                        <p className="text-[11px] text-slate-500">
+                          Afixar junto ao Chaveiro 991 / Quadro de Transportes
+                        </p>
+                      </div>
+
                       <button
                         type="button"
-                        onClick={() => handleCopyQrUrl(v.qr_code_token)}
-                        className="print:hidden w-full py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center space-x-1.5"
+                        onClick={() => handleCopyQrUrl('__HOME__')}
+                        className="print:hidden px-6 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center space-x-2"
                       >
-                        {copiedToken === v.qr_code_token ? (
+                        {copiedToken === '__HOME__' ? (
                           <>
-                            <Check className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>Link NFC Copiado!</span>
+                            <Check className="w-4 h-4 text-emerald-400" />
+                            <span>Link da Página Inicial Copiado!</span>
                           </>
                         ) : (
                           <>
-                            <Copy className="w-3.5 h-3.5" />
-                            <span>Copiar URL para Tag NFC</span>
+                            <Copy className="w-4 h-4" />
+                            <span>Copiar URL da Página Inicial</span>
                           </>
                         )}
                       </button>
                     </div>
-                  );
-                })}
-              </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
         </>

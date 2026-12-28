@@ -12,6 +12,62 @@ import {
 
 export const OVER_12H_THRESHOLD_HOURS = 12;
 
+export type NivelCombustivel = 'RESERVA' | '1/4' | '1/2' | '3/4' | 'CHEIO';
+
+export interface FuelVisualStyle {
+  label: string;
+  badgeClasses: string;
+  barClasses: string;
+  percent: number;
+}
+
+export function getFuelVisualStyle(nivel?: NivelCombustivel | null): FuelVisualStyle {
+  switch (nivel) {
+    case 'RESERVA':
+      return {
+        label: 'RESERVA',
+        badgeClasses: 'bg-rose-950 text-rose-300 border-rose-600',
+        barClasses: 'bg-rose-500',
+        percent: 12
+      };
+    case '1/4':
+      return {
+        label: '1/4',
+        badgeClasses: 'bg-amber-950 text-amber-300 border-amber-600',
+        barClasses: 'bg-amber-500',
+        percent: 25
+      };
+    case '1/2':
+      return {
+        label: '1/2',
+        badgeClasses: 'bg-blue-950 text-blue-300 border-blue-600',
+        barClasses: 'bg-blue-400',
+        percent: 50
+      };
+    case '3/4':
+      return {
+        label: '3/4',
+        badgeClasses: 'bg-emerald-950 text-emerald-300 border-emerald-700',
+        barClasses: 'bg-emerald-400',
+        percent: 75
+      };
+    case 'CHEIO':
+      return {
+        label: 'CHEIO',
+        badgeClasses: 'bg-emerald-950 text-emerald-300 border-emerald-500',
+        barClasses: 'bg-emerald-500',
+        percent: 100
+      };
+    default:
+      return {
+        label: 'N/D',
+        badgeClasses: 'bg-slate-900 text-slate-400 border-slate-700',
+        barClasses: 'bg-slate-600',
+        percent: 0
+      };
+  }
+}
+
 export interface EnrichedViatura extends Viatura {
   estadoEfetivo: EstadoViatura;
   condutorAtual: string | null;
@@ -26,6 +82,9 @@ export interface EnrichedViatura extends Viatura {
   isOver12hWarning: boolean;
   hoursInUse: number;
   durationInUseLabel: string | null;
+  /** Nível de combustível registado no fecho da última marcha desta viatura */
+  ultimoNivelCombustivel: NivelCombustivel | null;
+  ultimoNivelCombustivelAt: string | null;
 }
 
 export interface FleetSnapshot {
@@ -66,13 +125,30 @@ export function buildFleetSnapshot(
   rawPedidos: Pedido[],
   rawAnomalias: Anomalia[],
   rawEmprestimos: EmprestimoExterno[],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  rawFuelMarchas: Array<Pick<RegistoMarcha, 'viatura_id' | 'nivel_combustivel' | 'data_chegada' | 'data_saida'>> = []
 ): FleetSnapshot {
   const activeLoans = rawEmprestimos.filter(
     (e) => e.estado === 'ATIVO' && !e.data_devolucao_real
   );
   const pendingAnomaliasAll = rawAnomalias.filter((a) => a.estado_anomalia !== 'RESOLVIDO');
   const approvedPedidos = rawPedidos.filter((p) => p.estado_pedido === 'APROVADO');
+
+  // Último nível de combustível registado por viatura (ordenado pela marcha mais recente)
+  const latestFuelByViatura = new Map<string, { nivel: NivelCombustivel; at: string | null }>();
+  const sortedFuel = [...rawFuelMarchas].sort((a, b) => {
+    const tA = new Date(a.data_chegada || a.data_saida || 0).getTime();
+    const tB = new Date(b.data_chegada || b.data_saida || 0).getTime();
+    return tB - tA;
+  });
+  for (const fm of sortedFuel) {
+    if (fm.viatura_id && fm.nivel_combustivel && !latestFuelByViatura.has(fm.viatura_id)) {
+      latestFuelByViatura.set(fm.viatura_id, {
+        nivel: fm.nivel_combustivel,
+        at: fm.data_chegada || fm.data_saida || null
+      });
+    }
+  }
 
   const enriched: EnrichedViatura[] = rawViaturas.map((v) => {
     const activeLoan = activeLoans.find((e) => e.viatura_id === v.id) || null;
@@ -153,6 +229,8 @@ export function buildFleetSnapshot(
       }
     }
 
+    const fuelInfo = latestFuelByViatura.get(v.id);
+
     return {
       ...v,
       estadoEfetivo,
@@ -166,7 +244,9 @@ export function buildFleetSnapshot(
       hasSevereDefect,
       isOver12hWarning,
       hoursInUse,
-      durationInUseLabel
+      durationInUseLabel,
+      ultimoNivelCombustivel: fuelInfo?.nivel || null,
+      ultimoNivelCombustivelAt: fuelInfo?.at || null
     };
   });
 
@@ -206,12 +286,19 @@ export function buildFleetSnapshot(
  * Carrega o snapshot completo diretamente do Supabase (sem MOCK_DATA, sem localStorage).
  */
 export async function fetchFleetSnapshot(): Promise<FleetSnapshot> {
-  const [vRes, mRes, pRes, aRes, eRes] = await Promise.all([
+  const [vRes, mRes, pRes, aRes, eRes, fRes] = await Promise.all([
     supabase.from('viaturas').select('*').order('matricula', { ascending: true }),
     supabase.from('registos_marcha').select('*').is('data_chegada', null).order('data_saida', { ascending: false }),
     supabase.from('pedidos').select('*').order('created_at', { ascending: false }),
     supabase.from('anomalias').select('*').neq('estado_anomalia', 'RESOLVIDO').order('created_at', { ascending: false }),
-    supabase.from('emprestimos_externos').select('*').order('created_at', { ascending: false })
+    supabase.from('emprestimos_externos').select('*').order('created_at', { ascending: false }),
+    supabase
+      .from('registos_marcha')
+      .select('viatura_id, nivel_combustivel, data_chegada, data_saida')
+      .not('nivel_combustivel', 'is', null)
+      .order('data_chegada', { ascending: false, nullsFirst: false })
+      .order('data_saida', { ascending: false })
+      .limit(100)
   ]);
 
   if (vRes.error) {
@@ -223,7 +310,9 @@ export async function fetchFleetSnapshot(): Promise<FleetSnapshot> {
     (mRes.data || []) as RegistoMarcha[],
     (pRes.data || []) as Pedido[],
     (aRes.data || []) as Anomalia[],
-    (eRes.data || []) as EmprestimoExterno[]
+    (eRes.data || []) as EmprestimoExterno[],
+    Date.now(),
+    (fRes.data || []) as Array<Pick<RegistoMarcha, 'viatura_id' | 'nivel_combustivel' | 'data_chegada' | 'data_saida'>>
   );
 }
 
